@@ -80,6 +80,9 @@ func TestAPINodes_DetailOfADrainedNode(t *testing.T) {
 	var rest []string
 	for _, a := range d.Rest {
 		rest = append(rest, a.ID)
+		if a.IsUntold != (a.ID == "backup") || !a.IsUntold && !a.Told.Equal(later) {
+			t.Errorf("%s: untold %t, told %s", a.ID, a.IsUntold, a.Told)
+		}
 	}
 	if len(d.Allocs) != 1 || d.Allocs[0].ID != "runs" || len(d.Stopped) != 1 || d.Stopped[0].ID != "stopped" ||
 		!slices.Equal(rest, []string{"backup", "backup stops", "agent stops", "agent is to stop", "stops"}) || !d.DrainStarted.Equal(start) || d.Stopped[0].Name != "web.g[0]" || d.Stopped[0].CreateIndex != 7 || !d.DrainEnded.Equal(later) {

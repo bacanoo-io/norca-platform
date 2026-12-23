@@ -172,12 +172,30 @@ type NodeDetail struct {
 // isEmpty reports a node on which nothing runs any more that ends before the node goes.
 func (d *NodeDetail) isEmpty() bool { return len(d.Allocs)+len(d.Rest) == 0 }
 
-// isEnding reports a drained node on which allocations are still to stop. The drain is
-// complete when the last ones, those of the system jobs, were told to: they may still write
-// their logs or hold a volume. A node that does not answer never says that they stopped, so
-// they have the time of the whole drain and no more.
-func (d *NodeDetail) isEnding(spec *groupSpec, now time.Time) bool {
-	return len(d.Rest) > 0 && now.Before(d.DrainStarted.Add(spec.drainDeadline()+drainGrace))
+// isBusy reports a node with allocations that nobody told to stop and that end before the
+// node goes.
+func (d *NodeDetail) isBusy() bool {
+	return len(d.Allocs) > 0 || slices.ContainsFunc(d.Rest, func(a NodeAlloc) bool { return a.IsUntold })
+}
+
+// isEnding reports a node on which allocations are still to stop, since the start of its
+// drain or since they were told to. The drain is complete when the last ones, those of the
+// system jobs, were told to: they may still write their logs or hold a volume. A node that
+// does not answer never says that they stopped, so they have the time of a whole drain and
+// no more.
+func (d *NodeDetail) isEnding(spec *groupSpec, since, now time.Time) bool {
+	return len(d.Rest) > 0 && now.Before(since.Add(spec.drainDeadline()+drainGrace))
+}
+
+// toldAfter is when the last allocation of Rest was told to stop, or since when that was
+// before it.
+func (d *NodeDetail) toldAfter(since time.Time) time.Time {
+	for _, a := range d.Rest {
+		if a.Told.After(since) {
+			since = a.Told
+		}
+	}
+	return since
 }
 
 // NodeAlloc is an allocation on a node.
@@ -189,6 +207,10 @@ type NodeAlloc struct {
 	CreateIndex uint64
 	// Quota is the full quota for which it waits after a drain, "" for another reason.
 	Quota string
+	// Of an allocation of Rest: IsUntold says that nobody told it to stop, and Told is the
+	// last change of one that was told to, by the servers or its client.
+	IsUntold bool
+	Told     time.Time
 }
 
 // APINodes lists the nodes with the Norca API. The node list has no meta, so
@@ -285,6 +307,9 @@ func (n *APINodes) Detail(ctx context.Context, nodeID string) (*NodeDetail, erro
 		case !isAgent && isWorking(a.DesiredStatus, a.ClientStatus):
 			d.Allocs = append(d.Allocs, na)
 		case isRunning && (isToStop || jobType == api.JobTypeSysbatch):
+			if na.IsUntold = !isToStop; isToStop {
+				na.Told = time.Unix(0, a.ModifyTime)
+			}
 			d.Rest = append(d.Rest, na)
 		}
 		if !isAgent && a.DesiredStatus == api.AllocDesiredStatusStop && a.DesiredTransition.ShouldMigrate() &&

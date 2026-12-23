@@ -432,7 +432,7 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 			r.deletionFailed(ctx, obj, "reading the work of a node failed", node.ID, err)
 			return false, fmt.Sprintf("node %s: %v", node.Name, err)
 		}
-		if len(waiting) == 0 && d.isEnding(spec, r.now()) {
+		if len(waiting) == 0 && d.isEnding(spec, d.DrainStarted, r.now()) {
 			return false, fmt.Sprintf("%d allocations on the drained node %s to stop (%s)", len(d.Rest), node.Name, allocNames(d.Rest))
 		}
 		if len(waiting) == 0 {

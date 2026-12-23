@@ -540,7 +540,7 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 		}
 		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
-		case isComplete(d) && len(d.Allocs)+len(waiting) == 0 && d.isEnding(spec, now):
+		case isComplete(d) && len(d.Allocs)+len(waiting) == 0 && d.isEnding(spec, d.DrainStarted, now):
 			// Its agents are still to stop.
 		case isComplete(d) && len(d.Allocs)+len(waiting) == 0:
 			m.Phase, m.Started = phaseDeleting, now

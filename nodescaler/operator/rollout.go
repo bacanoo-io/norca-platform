@@ -133,6 +133,8 @@ type replacement struct {
 	Busy bool
 	// Before is what was kept of the work before the drain (drain_before.go).
 	Before []GroupBefore
+	// waits says what a node that gets empty by itself is waited for.
+	waits string
 }
 
 func (m *replacement) doc() map[string]any {
@@ -299,6 +301,9 @@ func (ro *rollout) conditions(spec *groupSpec, now time.Time) (condition, condit
 			phase := m.Phase
 			if m.Busy {
 				phase += ", the servers are too busy to say whether its work has another place"
+			}
+			if m.waits != "" {
+				phase += ", waiting for " + m.waits
 			}
 			names = append(names, fmt.Sprintf("%s (%s, %s)", m.NodeName, m.Reason, phase))
 		}
@@ -722,7 +727,7 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case err != nil:
 			r.rollFailed(ctx, obj, "reading a node failed", m.Node, err)
-		case d.isEmpty():
+		case !d.isBusy() && !d.isEnding(spec, d.toldAfter(m.Started), now):
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case !m.Expires.IsZero() && !now.Before(m.Expires):
 			// The hard limit came while it emptied by itself: drained.
@@ -730,6 +735,9 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 				fmt.Sprintf("node %s reached its hard age limit and is drained", m.NodeName))
 			m.Drain, m.Phase, m.Started = true, phaseLeaving, now
 			r.startDrain(ctx, obj, spec, m, now)
+		default:
+			left := slices.Concat(d.Allocs, d.Rest)
+			m.waits = fmt.Sprintf("%d allocations to end: %s", len(left), allocNames(left))
 		}
 
 	case phaseLeaving:
@@ -748,7 +756,7 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case err != nil:
 			r.rollFailed(ctx, obj, "reading a node failed", m.Node, err)
-		case isComplete(d) && len(d.Allocs)+len(waiting) == 0 && !isAtLimit && d.isEnding(spec, now):
+		case isComplete(d) && len(d.Allocs)+len(waiting) == 0 && !isAtLimit && d.isEnding(spec, d.DrainStarted, now):
 			// Its agents are still to stop.
 		case isComplete(d) && len(d.Allocs)+len(waiting) == 0:
 			r.deleteOld(ctx, obj, client, group, o, m, now)

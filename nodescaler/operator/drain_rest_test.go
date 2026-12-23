@@ -125,3 +125,40 @@ func TestDrain_WaitsUntilNothingRuns(t *testing.T) {
 		}
 	})
 }
+
+// A node that gets empty by itself is not waited for without an end: an allocation that was
+// told to stop has the time of a whole drain, from then on. Rolling names it.
+func TestRollout_EmptyingHasALimit(t *testing.T) {
+	const most = 15*time.Minute + drainGrace
+	e := rollEnv(t, 1, map[string]any{"rolling": map[string]any{"max_node_age": "10d", "jitter": "0%"}})
+	old := e.firstNode()
+	e.setMeta(old, map[string]string{MetaCreatedAt: e.now.Add(-11 * 24 * time.Hour).Format(time.RFC3339)})
+	e.nodes.mu.Lock()
+	e.nodes.detail(old).Allocs = allocs("web", 1)
+	e.nodes.mu.Unlock()
+	e.reconcile()
+	e.joinAll(nil)
+	pass := func(d time.Duration) {
+		e.advance(d)
+		e.registerProvider(e.now, "")
+		e.reconcile()
+	}
+	pass(0)
+	pass(5 * time.Hour)
+	if got := conditionOf(e.status(), CondRolling)["message"].(string); !strings.Contains(got, "emptying, waiting for 1 allocations to end: web-a of job web") {
+		t.Fatalf("Rolling: %s", got)
+	}
+	e.nodes.mu.Lock()
+	d := e.nodes.detail(old)
+	d.Rest, d.Allocs = d.Allocs, nil
+	d.Rest[0].Told = e.now
+	e.nodes.mu.Unlock()
+	pass(most - time.Second)
+	if len(e.instances()) != 2 {
+		t.Fatal("the instance went before the end of the wait")
+	}
+	pass(time.Second)
+	if len(e.instances()) != 1 {
+		t.Fatalf("%d instances, rollout %v", len(e.instances()), e.status()["rollout"])
+	}
+}

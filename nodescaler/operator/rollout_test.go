@@ -274,7 +274,10 @@ func TestRollout_AgeWaitsForEmpty(t *testing.T) {
 	}
 	e.nodes.mu.Lock()
 	e.nodes.detail(old).Allocs, e.nodes.detail(old).Rest = nil, allocs("backup", 1)
+	e.nodes.detail(old).Rest[0].IsUntold = true
 	e.nodes.mu.Unlock()
+	e.advance(2 * (15*time.Minute + drainGrace)) // its run has no limit
+	e.registerProvider(e.now, "")
 	e.reconcile()
 	if len(e.instances()) != 2 {
 		t.Fatalf("the old instance went with a sysbatch run on it: %d instances", len(e.instances()))
