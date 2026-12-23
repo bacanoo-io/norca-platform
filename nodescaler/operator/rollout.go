@@ -62,9 +62,13 @@ import (
 // backed off rollout whose nodes are close to their hard limit raises
 // RollBlocked.
 //
-// A drain that ended with work left on the node, or that hangs, gives the node
-// back in the same way (DrainStuck). A node whose work has no other place is
-// remembered (rollout_left.go) and raises RollBlocked. At its hard limit a node
+// Once the new node is ready, the servers are asked whether the work of the old one
+// has another place (drain_plan.go). When it has none for placeWait, or the answer
+// does not come for drainGrace, the old node is not drained: it is given back and the
+// rollout backs off (NoOtherPlace, DrainNotChecked). A drain that ended with work left
+// on the node, or that hangs, gives the node back in the same way (DrainStuck). A
+// node whose work has no other place is remembered (rollout_left.go) and raises
+// RollBlocked. At its hard limit a node
 // goes with the work that is left, which the event WorkStopped names.
 //
 // A week before its hard limit (an eighth of its life for a short one) a node
@@ -120,6 +124,9 @@ type replacement struct {
 	// Held is a node that was out of service by hand (ineligible) when the
 	// replacement took it: given back, it stays so.
 	Held bool
+	// Asked is when the servers were asked first and did not say that the work of
+	// the node has another place.
+	Asked time.Time
 }
 
 func (m *replacement) doc() map[string]any {
@@ -134,6 +141,9 @@ func (m *replacement) doc() map[string]any {
 	if m.Held {
 		d["held"] = true
 	}
+	if !m.Asked.IsZero() {
+		d["asked"] = m.Asked.UTC().Format(time.RFC3339)
+	}
 	return d
 }
 
@@ -147,6 +157,7 @@ func readReplacement(d map[string]any) *replacement {
 	m.Since, _ = time.Parse(time.RFC3339, str("since"))
 	m.Started, _ = time.Parse(time.RFC3339, str("started"))
 	m.Expires, _ = time.Parse(time.RFC3339, str("expires"))
+	m.Asked, _ = time.Parse(time.RFC3339, str("asked"))
 	if m.Instance == "" {
 		return nil
 	}
@@ -291,7 +302,7 @@ func (ro *rollout) conditions(spec *groupSpec, now time.Time) (condition, condit
 	case len(ro.Left) > 0:
 		// It may not end by itself: a person has to look, the hard limit
 		// close or not.
-		blocked = condition{Type: CondRollBlocked, Status: "True", Reason: reasonDrainStuck, Message: leftMessage(ro.Left)}
+		blocked = condition{Type: CondRollBlocked, Status: "True", Reason: leftReason(ro.Left), Message: leftMessage(ro.Left)}
 		if isNear {
 			blocked.Message += "; a node reaches its hard age limit at " + ro.Due.UTC().Format(time.RFC3339)
 		}
@@ -338,7 +349,7 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 	for _, m := range slices.Clone(ro.Replacing) {
 		r.continueReplacement(ctx, obj, client, group, spec, o, ro, m, now)
 	}
-	r.forgetLeft(ctx, spec, o, ro)
+	r.forgetLeft(ctx, spec, o, ro, now)
 	o.retiring = ro.retiring()
 	if len(ro.Replacing) > 0 {
 		res.requeue = r.cfg.JoinCheck
@@ -407,8 +418,8 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 		// The last new node was no place for the work of this one: none is
 		// asked for until the node is empty.
 		left := ro.left(c.inst.ID)
-		if left != nil && left.Stopped && !atLimit {
-			continue // a try would only stop its work once more
+		if left != nil && (left.Stopped || !left.Asked.IsZero()) && !atLimit {
+			continue // a try would only stop its work, once more
 		}
 		isNoUse := left != nil && left.Surged
 		surge := surging < spec.maxSurge() && !backedOff && !isNoUse
@@ -678,7 +689,7 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 		o.retiring = ro.retiring()
 		ready, _, _, _ := o.counts()
 		if ready >= spec.replicas() {
-			r.emptyOld(ctx, obj, spec, m, now)
+			r.emptyOld(ctx, obj, spec, ro, m, now)
 			return
 		}
 		if now.Sub(m.Started) > spec.joinDeadline()+drainGrace {
@@ -776,11 +787,36 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 	}
 }
 
-// emptyOld starts emptying the old node once the new one is ready.
-func (r *Reconciler) emptyOld(ctx context.Context, obj *api.CustomObject, spec *groupSpec, m *replacement, now time.Time) {
+// emptyOld starts emptying the old node once the new one is ready. It is drained only
+// when its work has another place, or at its hard limit.
+func (r *Reconciler) emptyOld(ctx context.Context, obj *api.CustomObject, spec *groupSpec, ro *rollout, m *replacement, now time.Time) {
 	if !m.Drain {
 		m.Phase, m.Started = phaseEmptying, now
 		return
+	}
+	if m.Expires.IsZero() || now.Before(m.Expires) {
+		plan, err := r.askDrainPlan(ctx, m.Node)
+		if m.Asked.IsZero() && (err != nil || !plan.isFree()) {
+			m.Asked = now
+		}
+		switch waited := now.Sub(m.Asked); {
+		case err != nil && waited < drainGrace:
+			r.rollFailed(ctx, obj, "asking whether the work of a node has another place failed", m.Node, err)
+			return
+		case err != nil:
+			r.cancelReplacement(ctx, obj, ro, m, "DrainNotChecked",
+				fmt.Sprintf("the servers did not say whether the work of node %s has another place: %v", m.NodeName, err), now)
+			return
+		case !plan.isFree() && waited < placeWait:
+			return // the new node may not offer all it has yet
+		case !plan.isFree():
+			r.cancelReplacement(ctx, obj, ro, m, reasonNoPlace,
+				noPlace(m.NodeName, plan.allocs(), plan.Hidden, plan.why()), now)
+			if ro.find(m.Instance) == nil { // given back
+				ro.setLeft(spec, m, nil, false).hold(plan, now)
+			}
+			return
+		}
 	}
 	m.Phase, m.Started = phaseLeaving, now
 	r.startDrain(ctx, obj, spec, m, now)

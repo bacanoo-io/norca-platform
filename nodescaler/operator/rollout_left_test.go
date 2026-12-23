@@ -19,7 +19,7 @@ func (e *env) leaveWork(id string, left []NodeAlloc) {
 	e.nodes.mu.Lock()
 	defer e.nodes.mu.Unlock()
 	d := e.nodes.detail(id)
-	d.Draining, d.LastDrain, d.Allocs = false, "complete", left
+	d.Draining, d.LastDrain, d.DrainEnded, d.Allocs = false, "complete", e.now, left
 }
 
 // play plays the world for n rounds of the given length as settle does, but the

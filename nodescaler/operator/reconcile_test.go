@@ -41,6 +41,38 @@ type fakeNodes struct {
 	unplaced map[string]bool
 	// services are the services of the allocations, by allocation ID.
 	services map[string]allocServices
+
+	// plans says that the servers know the question before a drain. noPlace names
+	// the jobs whose allocations have no other place by their answer, unread the ones
+	// of these that the operator may not read, and planErr is their error. asked are
+	// the nodes they were asked for.
+	plans           bool
+	noPlace, unread map[string]bool
+	unchecked       int
+	planErr         error
+	asked           []string
+}
+
+func (f *fakeNodes) DrainPlan(_ context.Context, id string) (*DrainPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.plans {
+		return nil, ErrNoDrainPlan
+	}
+	f.asked = append(f.asked, id)
+	if f.planErr != nil {
+		return nil, f.planErr
+	}
+	plan := &DrainPlan{Unchecked: f.unchecked}
+	for _, a := range f.detail(id).Allocs {
+		switch {
+		case f.unread[a.JobID]:
+			plan.Hidden++
+		case f.noPlace[a.JobID] || f.irreplaceable[a.JobID]:
+			plan.Unplaced = append(plan.Unplaced, PlannedAlloc{a, "memory on 2 nodes"})
+		}
+	}
+	return plan, nil
 }
 
 // allocServices are the services of an allocation and its shutdown_delay.
@@ -138,7 +170,7 @@ func (f *fakeNodes) finishDrain(id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	d := f.detail(id)
-	d.Draining, d.LastDrain, d.Allocs = false, "complete", nil
+	d.Draining, d.LastDrain, d.DrainEnded, d.Allocs = false, "complete", time.Now(), nil
 }
 
 func (f *fakeNodes) CancelDrain(_ context.Context, id string) error {
@@ -335,10 +367,16 @@ func (l *laggingProvider) Create(ctx context.Context, group string, req provider
 
 func newEnv(t *testing.T, token string) *env {
 	t.Helper()
+	return newEnvMax(t, token, 5)
+}
+
+// newEnvMax is newEnv with a group of the provider that has at most so many instances.
+func newEnvMax(t *testing.T, token string, most int) *env {
+	t.Helper()
 	e := &env{t: t, backend: fake.New(), nodes: &fakeNodes{},
 		now: time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)}
 	e.mock = mock.New(map[string]mock.GroupConfig{
-		"dc1": {Capacity: provider.Capacity{CPU: 4000, Memory: 8192, Disk: 40000}, Max: 5},
+		"dc1": {Capacity: provider.Capacity{CPU: 4000, Memory: 8192, Disk: 40000}, Max: most},
 	})
 	e.mock.Now = func() time.Time { return e.now }
 	e.lag = &laggingProvider{Provider: e.mock}

@@ -63,6 +63,9 @@ type NodeLister interface {
 	// Unplaced returns those of the allocations a drain stopped that their job
 	// still needs and that no other allocation has replaced.
 	Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAlloc, error)
+	// DrainPlan asks the servers which allocations of the node would have no
+	// other place after a drain. ErrNoDrainPlan when they do not know the question.
+	DrainPlan(ctx context.Context, nodeID string) (*DrainPlan, error)
 
 	// SetMeta changes the dynamic meta of a node: a nil value removes a key.
 	SetMeta(ctx context.Context, nodeID string, meta map[string]*string) error

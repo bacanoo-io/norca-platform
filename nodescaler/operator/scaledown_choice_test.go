@@ -23,6 +23,7 @@ type choiceCase struct {
 		Protected     bool
 		Irreplaceable bool
 		Down          bool
+		Stuck         bool // the servers find no other place for its work
 	}
 	// List names the nodes that the autoscaler lets go, nil without a list. Off is
 	// how far the scale of the list is from the wanted one, Minutes its age.
@@ -68,6 +69,7 @@ func TestScaleDown_Choice(t *testing.T) {
 			e, insts := grown(t, len(tc.Nodes), nil)
 			ids := map[string]string{}
 			e.nodes.irreplaceable = map[string]bool{"stays": true}
+			e.nodes.plans, e.nodes.noPlace = true, map[string]bool{"stuck": true}
 			for i, n := range tc.Nodes {
 				id := "node-" + insts[i].Name
 				ids[n.Name] = id
@@ -77,6 +79,9 @@ func TestScaleDown_Choice(t *testing.T) {
 				}
 				if n.Irreplaceable {
 					d.Allocs = allocs("stays", n.Allocs)
+				}
+				if n.Stuck {
+					d.Allocs = allocs("stuck", n.Allocs)
 				}
 				if n.Down {
 					e.nodes.down(id)

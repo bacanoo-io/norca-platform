@@ -5,17 +5,16 @@ package operator
 
 import "time"
 
-// The nodes that the autoscaler lets go. The autoscaler can ask the checks of the
-// scheduler whether the work of a node has another place, which the operator can't.
-// Before it lowers the scale it writes the nodes it found free to go into
+// The nodes that the autoscaler lets go. The autoscaler asks the checks of the
+// scheduler whether the work of a node has another place. Before it lowers the scale it writes the nodes it found free to go into
 // status.scaleDownNodes: the scale they are for, the time, and a few nodes. The operator
 // chooses among them by its own rules, and drains no other node for that scale: one
 // allocation that can't move keeps its node, not the whole group.
 //
-// The list is a hint of the moment. For another scale (a person lowered it further), or
-// when it is older than listAge (the operator was away), it does not count, and the
-// operator chooses as without one. Whether the work really found a place is seen at the
-// end of the drain (continueRemoval).
+// The list is a hint of the moment, and the operator asks the servers again before it
+// drains a node of it (drain_plan.go). For another scale (a person lowered it further)
+// or when it is older than listAge (the operator was away), it does not count, and the
+// operator chooses as without one.
 
 const (
 	// listAge is how long the list of the autoscaler counts.
@@ -30,21 +29,26 @@ const (
 // supported is status.supports.
 func supported() []any { return []any{scaleDownNodesKey} }
 
-// nodesToChoose returns the IDs of the nodes that the autoscaler lets go for the scale;
-// false without a list that counts.
-func nodesToChoose(status map[string]any, want int64, now time.Time) ([]string, bool) {
+// scaleDownList is what the list of the autoscaler says for a scale.
+type scaleDownList struct {
+	ids    []string // the nodes that may go, when the list counts
+	counts bool     // only these nodes may go
+}
+
+// nodesToChoose reads the list of the autoscaler for the scale.
+func nodesToChoose(status map[string]any, want int64, now time.Time) scaleDownList {
 	list, ok := status[scaleDownNodesKey].(map[string]any)
 	if !ok {
-		return nil, false
+		return scaleDownList{}
 	}
 	replicas, ok := list["replicas"].(float64)
 	if !ok || int64(replicas) != want {
-		return nil, false
+		return scaleDownList{}
 	}
 	text, _ := list["time"].(string)
 	at, err := time.Parse(time.RFC3339, text)
 	if err != nil || now.Sub(at) > listAge {
-		return nil, false
+		return scaleDownList{}
 	}
 	nodes, _ := list["nodes"].([]any)
 	ids := []string{}
@@ -54,5 +58,5 @@ func nodesToChoose(status map[string]any, want int64, now time.Time) ([]string, 
 			ids = append(ids, id)
 		}
 	}
-	return ids, true
+	return scaleDownList{ids: ids, counts: true}
 }

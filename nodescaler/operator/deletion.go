@@ -20,11 +20,13 @@ import (
 // it creates instances for, so deleting the object only marks it; the
 // operator then deals with the instances of the group by spec.deletion.policy:
 //
-//   - drain (the default): the node of every instance is drained with the
+//   - drain (the default): the nodes of all instances are made ineligible, and
+//     the servers are asked for each whether its work has another place
+//     (drain_plan.go). A node whose work has one is drained with the
 //     drain_deadline of the scale down, and the instance is deleted once its
-//     drain is complete and left no work on the node: work without another
-//     place holds the instance; an instance whose node has not joined (or is
-//     down) is deleted at once;
+//     drain is complete and left no work on the node. Work without another place
+//     runs on and holds the instance; it is asked for again every placeWait. An
+//     instance whose node has not joined (or is down) is deleted at once;
 //   - terminate: every instance is deleted at once, its allocations are
 //     rescheduled when its node goes down;
 //   - orphan: the instances stay, with the labels of the group, and only the
@@ -62,18 +64,32 @@ const (
 
 // deletionState is status.deletion: the policy being applied, when each
 // instance was deleted (its node is waited for, up to downWait), what the
-// deletion waits for, and the work that the drains stopped and that has no other
-// place.
+// deletion waits for, the work that the drains stopped and that has no other
+// place, and the nodes that are not drained yet.
 type deletionState struct {
 	Policy  string
 	Deleted map[string]time.Time // by the operator's name of the instance
 	Waiting []string
 	Left    map[string][]NodeAlloc // by node ID
+	Held    map[string]*heldNode   // by node ID
+}
+
+// heldNode is a node that the deletion took out of service and has not drained.
+type heldNode struct {
+	// Drained is when an earlier drain of the node ended: a drain that ended at
+	// another time is of this deletion.
+	Drained time.Time
+	// Asked is when the servers said that its work has no other place, and Why
+	// what they said.
+	Asked time.Time
+	Why   string
+	// isKept says that the status has it already.
+	isKept bool
 }
 
 func readDeletion(status map[string]any) deletionState {
 	d, _ := status["deletion"].(map[string]any)
-	s := deletionState{Deleted: map[string]time.Time{}, Left: map[string][]NodeAlloc{}}
+	s := deletionState{Deleted: map[string]time.Time{}, Left: map[string][]NodeAlloc{}, Held: map[string]*heldNode{}}
 	s.Policy, _ = d["policy"].(string)
 	deleted, _ := d["deleted"].(map[string]any)
 	for name, at := range deleted {
@@ -84,6 +100,15 @@ func readDeletion(status map[string]any) deletionState {
 	left, _ := d["workLeft"].(map[string]any)
 	for id, allocs := range left {
 		s.Left[id] = readAllocs(allocs)
+	}
+	held, _ := d["notDrained"].(map[string]any)
+	for id, raw := range held {
+		doc, _ := raw.(map[string]any)
+		h := &heldNode{isKept: true}
+		h.Drained, _ = time.Parse(time.RFC3339Nano, fmt.Sprint(doc["drained"]))
+		h.Asked, _ = time.Parse(time.RFC3339, fmt.Sprint(doc["asked"]))
+		h.Why, _ = doc["why"].(string)
+		s.Held[id] = h
 	}
 	return s
 }
@@ -104,6 +129,20 @@ func (s deletionState) doc() map[string]any {
 			left[id] = allocDocs(allocs)
 		}
 		d["workLeft"] = left
+	}
+	if len(s.Held) > 0 {
+		held := map[string]any{}
+		for id, h := range s.Held {
+			doc := map[string]any{}
+			if !h.Drained.IsZero() {
+				doc["drained"] = h.Drained.UTC().Format(time.RFC3339Nano)
+			}
+			if !h.Asked.IsZero() {
+				doc["asked"], doc["why"] = h.Asked.UTC().Format(time.RFC3339), h.Why
+			}
+			held[id] = doc
+		}
+		d["notDrained"] = held
 	}
 	return d
 }
@@ -157,6 +196,14 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 		return 0, fmt.Errorf("listing the nodes of node group %s: %w", obj.Name, err)
 	}
 	strays := matchNodes(obj.Name, o, nodes, nil, nil)
+	plans := 0
+	if policy == deletionDrain {
+		if !r.takeOut(ctx, obj, o, state) {
+			plans = maxDeletionPlans // a node of the group could be taken for a place
+		}
+	} else {
+		clear(state.Held)
+	}
 
 	for _, inst := range slices.Clone(o.instances) {
 		name := instanceKey(inst)
@@ -166,7 +213,7 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 			continue
 		}
 		if policy == deletionDrain && isLive(inst) && hasNode && node.Ready {
-			done, why := r.drainForDeletion(ctx, obj, spec, state, node)
+			done, why := r.drainForDeletion(ctx, obj, spec, state, node, &plans)
 			if !done {
 				state.Waiting = append(state.Waiting, why)
 				continue
@@ -269,10 +316,60 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 	return r.deletionStatus(ctx, obj, spec, state, o, pend, now)
 }
 
-// drainForDeletion drains the node of an instance of a deleted group, and
-// reports whether the drain is complete and left no work on the node, or what is
-// waited for.
-func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject, spec *groupSpec, state deletionState, node Node) (bool, string) {
+// takeOut makes the nodes of a deleted group ineligible that the deletion has not
+// drained, before the servers are asked whether their work has another place: no node of
+// the group is one. It reports whether all are.
+func (r *Reconciler) takeOut(ctx context.Context, obj *api.CustomObject, o *observed, state deletionState) bool {
+	isAll := true
+	there := map[string]bool{}
+	for _, inst := range o.instances {
+		node, ok := o.nodeOf[instanceKey(inst)]
+		if !isLive(inst) || !ok || !node.Ready {
+			continue
+		}
+		there[node.ID] = true
+		d, err := r.Nodes.Detail(ctx, node.ID)
+		if err != nil {
+			isAll = isAll && errors.Is(err, ErrNodeNotFound)
+			continue // drainForDeletion reports it
+		}
+		held := state.Held[node.ID]
+		if d.Draining || held == nil && isComplete(d) && !d.Eligible || held != nil && isComplete(d) && !d.DrainEnded.Equal(held.Drained) {
+			delete(state.Held, node.ID) // its drain runs or ended
+			continue
+		}
+		if held == nil {
+			held = &heldNode{Drained: d.DrainEnded}
+			state.Held[node.ID] = held
+		}
+		if !d.Eligible {
+			continue
+		}
+		if isComplete(d) && !held.isKept {
+			// Ineligible, it looks like a node that this deletion has drained: the
+			// status has to know first that it is not.
+			isAll = false
+			continue
+		}
+		if err := r.Nodes.SetIneligible(ctx, node.ID); err != nil {
+			r.deletionFailed(ctx, obj, "making a node ineligible failed", node.ID, err)
+			isAll = false
+		}
+	}
+	for id := range state.Held {
+		if !there[id] {
+			delete(state.Held, id)
+		}
+	}
+	return isAll
+}
+
+// drainForDeletion drains the node of an instance of a deleted group once its work
+// has another place, and reports whether the drain is complete and left no work on
+// the node, or what is waited for. It counts the questions to the servers in plans.
+func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject, spec *groupSpec, state deletionState, node Node,
+	plans *int) (bool, string) {
+
 	d, err := r.Nodes.Detail(ctx, node.ID)
 	if errors.Is(err, ErrNodeNotFound) {
 		return true, ""
@@ -281,9 +378,14 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 		r.deletionFailed(ctx, obj, "reading a node failed", node.ID, err)
 		return false, fmt.Sprintf("node %s: %v", node.Name, err)
 	}
+	held := state.Held[node.ID]
 	switch {
 	case d.Draining:
 		return false, fmt.Sprintf("the drain of node %s", node.Name)
+	case held != nil:
+		if isFree, why := r.isFreeToGo(ctx, obj, node, held, plans); !isFree {
+			return false, why
+		}
 	case isComplete(d) && !d.Eligible:
 		// Drained, and not made eligible again since. Work without another place
 		// (rollout_left.go) is waited for: the scheduler places it when one comes
@@ -329,6 +431,34 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 	r.event(ctx, obj, api.ObjectEventTypeNormal, "DrainStarted",
 		fmt.Sprintf("node %s of the deleted node group is drained (deadline %s)", node.Name, spec.drainDeadline()))
 	return false, fmt.Sprintf("the drain of node %s", node.Name)
+}
+
+// isFreeToGo asks the servers whether the work of a node of a deleted group has another
+// place, or says what is waited for. An answer counts for placeWait.
+func (r *Reconciler) isFreeToGo(ctx context.Context, obj *api.CustomObject, node Node, held *heldNode, plans *int) (bool, string) {
+	now := r.now()
+	switch {
+	case !held.Asked.IsZero() && now.Sub(held.Asked) < placeWait:
+		return false, held.Why
+	case *plans >= maxDeletionPlans && held.Why != "":
+		return false, held.Why
+	case *plans >= maxDeletionPlans:
+		return false, fmt.Sprintf("the check whether the work of node %s has another place", node.Name)
+	}
+	*plans++
+	plan, err := r.askDrainPlan(ctx, node.ID)
+	switch {
+	case errors.Is(err, ErrNodeNotFound): // the drain reports it
+	case err != nil:
+		*plans = maxDeletionPlans // the next look asks again
+		r.deletionFailed(ctx, obj, "asking whether the work of a node has another place failed", node.ID, err)
+		return false, fmt.Sprintf("node %s: %v", node.Name, err)
+	case !plan.isFree():
+		held.Asked, held.Why = now, "a place: "+noPlace(node.Name, plan.allocs(), plan.Hidden, plan.why())
+		return false, held.Why
+	}
+	held.Asked, held.Why = time.Time{}, ""
+	return true, ""
 }
 
 // deletionStatus writes what the deletion waits for, and DeletionBlocked

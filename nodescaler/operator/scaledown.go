@@ -26,9 +26,9 @@ import (
 //     (only a node without allocations, made ineligible, checked again after
 //     a settle time, and never drained). A node with the meta
 //     norca.scale.protect = "true" is never chosen, and least_busy does not
-//     choose a node one of whose allocations could not be placed again
-//     (distinct_hosts with no other node free for it). When the autoscaler
-//     named the nodes that may go, the choice is among these (scaledown_list.go);
+//     choose a node one of whose allocations has no other place, by the answer of
+//     the servers (drain_plan.go). When the autoscaler named the nodes that may go,
+//     the choice is among these (scaledown_list.go);
 //   - when no node may go, the condition ScaleDownBlocked is set with a
 //     retryAfter time that doubles with each veto (10 minutes to 6 hours); the
 //     autoscaler sets the scale back and does not lower it before that time;
@@ -241,8 +241,16 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 		return res
 	}
 
-	ids, isListed := nodesToChoose(status, want, now)
-	inst, node, why := r.chooseNode(ctx, spec, o, ro, ids, isListed && spec.selector() != selectorEmpty)
+	var list scaleDownList
+	if spec.selector() != selectorEmpty {
+		list = nodesToChoose(status, want, now)
+	}
+	inst, node, why, err := r.chooseNode(ctx, spec, o, ro, list, res.veto.Vetoes)
+	if err != nil {
+		r.downFailed(ctx, obj, "asking whether the work of a node has another place failed", node.ID, err)
+		res.requeue = r.cfg.RetryAfter
+		return res
+	}
 	if inst == nil {
 		res.veto.block(now, "NoCandidate", why)
 		r.event(ctx, obj, api.ObjectEventTypeWarning, CondScaleDownBlocked, res.veto.condition(now).Message)
@@ -290,13 +298,17 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 	return res
 }
 
-// chooseNode picks the node that goes, or says why none may. With isListed only the
-// nodes with the IDs may. A node whose replacement left work on it (ro) may not.
-func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observed, ro *rollout, ids []string, isListed bool) (*provider.Instance, Node, string) {
+// chooseNode picks the node that goes, or says why none may. With a list that counts
+// only its nodes may. A node whose replacement left work on it (ro) may not. The servers
+// are asked for at most maxPlans nodes; the next try (vetoes) goes on after these. An
+// error is of the question for the node that is returned with it.
+func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observed, ro *rollout, list scaleDownList,
+	vetoes int) (*provider.Instance, Node, string, error) {
+
 	type candidate struct {
 		inst   provider.Instance
 		node   Node
-		allocs int
+		allocs []NodeAlloc
 	}
 	var cands []candidate
 	var reasons []string
@@ -306,7 +318,7 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 		if !isLive(inst) || !ok || !node.Ready {
 			continue
 		}
-		if isListed && !slices.Contains(ids, node.ID) {
+		if list.counts && !slices.Contains(list.ids, node.ID) {
 			others++
 			continue
 		}
@@ -320,33 +332,19 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 			continue
 		}
 		if left := ro.left(inst.ID); left != nil {
-			reasons = append(reasons, workLeft(node.Name, left.Allocs, left.Stopped))
+			reasons = append(reasons, left.message())
 			continue
 		}
-		if spec.selector() == selectorEmpty {
-			if len(d.Allocs) > 0 {
-				reasons = append(reasons, fmt.Sprintf("%s: %d allocations (selector empty)", node.Name, len(d.Allocs)))
-				continue
-			}
-		} else if why := r.irreplaceable(ctx, d.Allocs, node.ID); why != "" {
-			reasons = append(reasons, node.Name+": "+why)
+		if spec.selector() == selectorEmpty && len(d.Allocs) > 0 {
+			reasons = append(reasons, fmt.Sprintf("%s: %d allocations (selector empty)", node.Name, len(d.Allocs)))
 			continue
 		}
-		cands = append(cands, candidate{inst, node, len(d.Allocs)})
-	}
-	if len(cands) == 0 {
-		if others > 0 {
-			reasons = append(reasons, fmt.Sprintf("%d nodes: the autoscaler did not find another place for their work", others))
-		}
-		if len(reasons) == 0 {
-			reasons = append(reasons, "no ready node of the group")
-		}
-		return nil, Node{}, "no node of the group may go: " + strings.Join(reasons, "; ")
+		cands = append(cands, candidate{inst, node, d.Allocs})
 	}
 	// The least busy, then the oldest: it is the closest to its age limit.
 	slices.SortStableFunc(cands, func(a, b candidate) int {
-		if a.allocs != b.allocs {
-			return a.allocs - b.allocs
+		if len(a.allocs) != len(b.allocs) {
+			return len(a.allocs) - len(b.allocs)
 		}
 		switch {
 		case a.node.CreateIndex < b.node.CreateIndex:
@@ -356,7 +354,49 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 		}
 		return 0
 	})
-	return &cands[0].inst, cands[0].node, ""
+	if spec.selector() == selectorEmpty && len(cands) > 0 {
+		return &cands[0].inst, cands[0].node, "", nil
+	}
+	if n := len(cands); n > maxPlans {
+		first := vetoes * maxPlans % n
+		cands = slices.Concat(cands[first:], cands[:first])
+	}
+	knowPlans := true
+	for i, c := range cands {
+		if knowPlans && i == maxPlans {
+			reasons = append(reasons, fmt.Sprintf("%d more nodes are looked at with the next tries", len(cands)-i))
+			break
+		}
+		if knowPlans {
+			plan, err := r.askDrainPlan(ctx, c.node.ID)
+			switch {
+			case errors.Is(err, ErrNodeNotFound):
+				reasons = append(reasons, c.node.Name+": it is gone")
+				continue
+			case err != nil:
+				return nil, c.node, "", err
+			case !plan.isFree():
+				reasons = append(reasons, noPlace(c.node.Name, plan.allocs(), plan.Hidden, plan.why()))
+				continue
+			case plan != nil:
+				return &c.inst, c.node, "", nil
+			}
+			knowPlans = false
+		}
+		// Older servers: what the operator can see itself.
+		if why := r.irreplaceable(ctx, c.allocs, c.node.ID); why != "" {
+			reasons = append(reasons, c.node.Name+": "+why)
+			continue
+		}
+		return &c.inst, c.node, "", nil
+	}
+	if others > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d nodes: the autoscaler did not find another place for their work", others))
+	}
+	if len(reasons) == 0 {
+		reasons = append(reasons, "no ready node of the group")
+	}
+	return nil, Node{}, "no node of the group may go: " + strings.Join(reasons, "; "), nil
 }
 
 // irreplaceable says why an allocation of the node could not be placed again

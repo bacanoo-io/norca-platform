@@ -22,22 +22,29 @@ import (
 // deleted for it: the node is given back, and the work that waits starts on it
 // again.
 //
-// A replacement that ends so is remembered in status.rollout.workLeft, because the
-// new node was there already and was no place for the work either: a new node at
-// each try would be bought and removed again, up to four times a day, for ever.
-// While the node is remembered
+// The operator asks the servers before the drain (drain_plan.go), so this is for a
+// place that was lost in between, and for servers that do not know the question.
+//
+// A replacement that ends so, or that is given up because of the answer of the
+// servers, is remembered in status.rollout.workLeft, because the new node was there
+// already and was no place for the work either: a new node at each try would be
+// bought and removed again, up to four times a day, for ever. While the node is
+// remembered
 //
 //   - RollBlocked is True and names the node and its allocations;
-//   - a node whose work was stopped is not tried again: each try would stop it
-//     once more. One whose work ran on is, when the backoff ends, after the
-//     other outdated nodes, and without a new node first when it had one: its
-//     instance is replaced once it is empty;
+//   - it is not tried again; its hard limit ends that;
 //   - a scale down does not choose it, so the new node of the failed try, or
 //     another node, goes and not the one that can't.
 //
-// It is forgotten when none of the work is on the node or waits any more, when the
-// node is not outdated any more, and when the template or rolling.generation
-// changed: another template may make a node with room for the work.
+// The servers are asked for the node again every askAgain. It is forgotten when they
+// say that all of its work has another place, when none of the work is on the node or
+// waits any more, when the node is not outdated any more, and when the template or
+// rolling.generation changed: another template may make a node with room for the work.
+//
+// With servers that do not know the question nobody sees that a place came up. A node
+// whose work was stopped is remembered on: each try would stop it once more. One whose
+// work ran on is tried again when the backoff ends, after the other outdated nodes, and
+// without a new node first when it had one: its instance is replaced once it is empty.
 //
 // A replacement without a new node first (max_surge = 0) does not look at the work
 // that was stopped: its new node, which may take it, comes after the instance is
@@ -51,6 +58,9 @@ const reasonDrainStuck = "DrainStuck"
 // the node is given back.
 const placeWait = time.Minute
 
+// askAgain is how long the answer of the servers for a remembered node counts.
+const askAgain = 10 * time.Minute
+
 // leftNode is a node whose replacement left work on it.
 type leftNode struct {
 	Instance string // the provider's ID
@@ -60,6 +70,24 @@ type leftNode struct {
 	Surged   bool   // the new node was there, and was no place for the work
 	Stopped  bool   // the drain stopped the work
 	Allocs   []NodeAlloc
+	// Asked is when the servers said that the work has no other place, zero when
+	// they did not; Hidden is the number of allocations they did not name, Why
+	// their reasons.
+	Asked  time.Time
+	Hidden int
+	Why    string
+}
+
+// hold is what the servers said.
+func (n *leftNode) hold(plan *DrainPlan, now time.Time) {
+	n.Allocs, n.Hidden, n.Why, n.Asked, n.Stopped = plan.allocs(), plan.Hidden, plan.why(), now, false
+}
+
+func (n *leftNode) message() string {
+	if !n.Asked.IsZero() {
+		return noPlace(n.NodeName, n.Allocs, n.Hidden, n.Why)
+	}
+	return workLeft(n.NodeName, n.Allocs, n.Stopped)
 }
 
 // templateOf names what a new node of the group is made of.
@@ -70,8 +98,12 @@ func templateOf(spec *groupSpec) string {
 func leftDocs(left []leftNode) []any {
 	docs := make([]any, 0, len(left))
 	for _, n := range left {
-		docs = append(docs, map[string]any{"instance": n.Instance, "node": n.Node, "nodeName": n.NodeName,
-			"template": n.Template, "surged": n.Surged, "stopped": n.Stopped, "allocs": allocDocs(n.Allocs)})
+		d := map[string]any{"instance": n.Instance, "node": n.Node, "nodeName": n.NodeName,
+			"template": n.Template, "surged": n.Surged, "stopped": n.Stopped, "allocs": allocDocs(n.Allocs)}
+		if !n.Asked.IsZero() {
+			d["asked"], d["hidden"], d["why"] = n.Asked.UTC().Format(time.RFC3339), n.Hidden, n.Why
+		}
+		docs = append(docs, d)
 	}
 	return docs
 }
@@ -83,10 +115,13 @@ func readLeft(rollout map[string]any) []leftNode {
 	for _, item := range list {
 		d, _ := item.(map[string]any)
 		n := leftNode{Instance: str(d, "instance"), Node: str(d, "node"), NodeName: str(d, "nodeName"),
-			Template: str(d, "template"), Allocs: readAllocs(d["allocs"])}
+			Template: str(d, "template"), Allocs: readAllocs(d["allocs"]), Why: str(d, "why")}
+		n.Asked, _ = time.Parse(time.RFC3339, str(d, "asked"))
+		hidden, _ := d["hidden"].(float64)
+		n.Hidden = int(hidden)
 		n.Surged, _ = d["surged"].(bool)
 		n.Stopped, _ = d["stopped"].(bool)
-		if n.Instance != "" && len(n.Allocs) > 0 {
+		if n.Instance != "" && len(n.Allocs)+n.Hidden > 0 {
 			left = append(left, n)
 		}
 	}
@@ -125,41 +160,75 @@ func (ro *rollout) left(instance string) *leftNode {
 	return nil
 }
 
-// setLeft remembers the node of a replacement that left work on it.
-func (ro *rollout) setLeft(spec *groupSpec, m *replacement, allocs []NodeAlloc, stopped bool) {
+// setLeft remembers the node of a replacement that left work on it, and returns what
+// it remembers.
+func (ro *rollout) setLeft(spec *groupSpec, m *replacement, allocs []NodeAlloc, stopped bool) *leftNode {
 	n := leftNode{Instance: m.Instance, Node: m.Node, NodeName: m.NodeName, Template: templateOf(spec), Surged: m.Surge, Stopped: stopped,
 		Allocs: allocs}
 	if old := ro.left(m.Instance); old != nil {
 		n.Surged = n.Surged || old.Surged
 		*old = n
-		return
+		return old
 	}
 	ro.Left = append(ro.Left, n)
+	return &ro.Left[len(ro.Left)-1]
 }
 
-// forgetLeft forgets the nodes that are gone or without the work that was left,
-// and all when the template changed or nothing is replaced.
-func (r *Reconciler) forgetLeft(ctx context.Context, spec *groupSpec, o *observed, ro *rollout) {
-	template := templateOf(spec)
-	ro.Left = slices.DeleteFunc(ro.Left, func(n leftNode) bool {
-		if !spec.Enforce || n.Template != template || o.find(n.Instance) == nil {
-			return true
+// forgetLeft forgets the nodes that are gone, without the work that was left, or whose
+// work has another place by the answer of the servers, and all when the template
+// changed or nothing is replaced.
+func (r *Reconciler) forgetLeft(ctx context.Context, spec *groupSpec, o *observed, ro *rollout, now time.Time) {
+	template, plans := templateOf(spec), 0
+	kept := ro.Left[:0:0]
+	for _, n := range ro.Left {
+		if !r.isOver(ctx, spec, o, ro, &n, template, &plans, now) {
+			kept = append(kept, n)
 		}
-		d, err := r.Nodes.Detail(ctx, n.Node)
-		if err != nil {
-			return false // looked at again
-		}
+	}
+	ro.Left = kept
+}
+
+// isOver reports a remembered node to forget. It counts the questions in plans.
+func (r *Reconciler) isOver(ctx context.Context, spec *groupSpec, o *observed, ro *rollout, n *leftNode, template string,
+	plans *int, now time.Time) bool {
+
+	if !spec.Enforce || n.Template != template || o.find(n.Instance) == nil {
+		return true
+	}
+	d, err := r.Nodes.Detail(ctx, n.Node)
+	if err != nil {
+		return false // looked at again
+	}
+	if n.Stopped {
 		waiting, err := r.Nodes.Unplaced(ctx, n.Allocs)
-		if err != nil || n.Stopped && len(waiting) > 0 {
+		if err != nil || len(waiting) > 0 {
 			return false
 		}
-		// An allocation that was started again or updated has another ID.
-		return !slices.ContainsFunc(d.Allocs, func(a NodeAlloc) bool {
-			return slices.ContainsFunc(n.Allocs, func(b NodeAlloc) bool {
-				return a.Namespace == b.Namespace && a.JobID == b.JobID && a.Group == b.Group
-			})
+	}
+	// An allocation that was started again or updated has another ID.
+	if n.Hidden == 0 && !slices.ContainsFunc(d.Allocs, func(a NodeAlloc) bool {
+		return slices.ContainsFunc(n.Allocs, func(b NodeAlloc) bool {
+			return a.Namespace == b.Namespace && a.JobID == b.JobID && a.Group == b.Group
 		})
-	})
+	}) {
+		return true
+	}
+	if ro.find(n.Instance) != nil || now.Sub(n.Asked) < askAgain || *plans == maxPlans {
+		return false
+	}
+	*plans++
+	plan, err := r.askDrainPlan(ctx, n.Node)
+	switch {
+	case err != nil:
+		*plans = maxPlans // the next look asks again
+		r.log.Warn("asking whether the work of a node has another place failed", "node", n.Node, "error", err)
+	case plan == nil: // older servers
+	case plan.isFree():
+		return true
+	default:
+		n.hold(plan, now)
+	}
+	return false
 }
 
 // keepLeft forgets the ready nodes that are neither outdated nor being replaced.
@@ -178,9 +247,18 @@ func (ro *rollout) keepLeft(outdated []outdatedNode, o *observed) {
 func leftMessage(left []leftNode) string {
 	parts := make([]string, 0, len(left))
 	for _, n := range left {
-		parts = append(parts, workLeft(n.NodeName, n.Allocs, n.Stopped))
+		parts = append(parts, n.message())
 	}
 	return strings.Join(parts, "; ")
+}
+
+// leftReason is the reason of RollBlocked for the nodes: NoOtherPlace when no drain
+// touched their work.
+func leftReason(left []leftNode) string {
+	if slices.ContainsFunc(left, func(n leftNode) bool { return n.Asked.IsZero() }) {
+		return reasonDrainStuck
+	}
+	return reasonNoPlace
 }
 
 // isComplete reports a node whose last drain ended by itself. Work may be left.
