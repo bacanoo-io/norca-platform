@@ -499,11 +499,18 @@ func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAll
 	return unplaced, nil
 }
 
+// descNotNeeded is what the servers say of an allocation that they stopped because the
+// count of its group went down, or its job was stopped.
+const descNotNeeded = "alloc not needed due to job update"
+
 // otherNames returns how many allocations of the group took the room of the stopped ones
-// under a name that did not run when the drain began. One that replaces work which ended
-// since then does not count, and one of another version of the job neither: it may come
-// from a higher count. Other work of the group that was stopped since then and has no
-// successor comes first. When in doubt the number is too low, which holds the node.
+// under a name that nobody waited for when the drain began: it had no allocation yet, or
+// the job did not need the last ones any more. One that replaces work which failed, was
+// lost, or was stopped on another node does not count, however long before the drain that
+// was: the place was found beside the one for this work. One of another version of the job
+// does not count either: it may come from a higher count. Other work of the group that was
+// stopped since the drain began and has no successor comes first. When in doubt the number
+// is too low, which holds the node.
 func otherNames(allocs []*api.AllocationListStub, stopped []NodeAlloc, group string) int {
 	var began time.Time
 	own := map[string]bool{}
@@ -540,14 +547,16 @@ func otherNames(allocs []*api.AllocationListStub, stopped []NodeAlloc, group str
 	for _, list := range byName {
 		slices.SortFunc(list, func(a, b *api.AllocationListStub) int { return cmp.Compare(a.CreateIndex, b.CreateIndex) })
 		ranBefore := false // work of the name ran or started when the drain began
+		isInUse := false   // the name had work then, or was to get it again
 		for _, a := range list {
 			if time.Unix(0, a.CreateTime).Before(began) {
 				ranBefore = ranBefore || isWorking(a.DesiredStatus, a.ClientStatus) || !time.Unix(0, a.ModifyTime).Before(began)
+				isInUse = isInUse || ranBefore || a.DesiredDescription != descNotNeeded
 			}
 		}
 		last := list[len(list)-1]
 		switch isNew := !time.Unix(0, last.CreateTime).Before(began); {
-		case !ranBefore && isNew && last.JobVersion == version:
+		case !isInUse && isNew && last.JobVersion == version:
 			n++
 		case ranBefore && !isNew && last.DesiredStatus == api.AllocDesiredStatusStop:
 			n-- // it waits for a place as well
