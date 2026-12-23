@@ -65,14 +65,24 @@ func TestAPINodes_DetailOfADrainedNode(t *testing.T) {
 			alloc("backup", "run", "running", later, func(a *api.Allocation) { a.Job.Type = new("sysbatch") }),
 			alloc("backup done", "run", "complete", later, func(a *api.Allocation) { a.Job.Type = new("sysbatch") }),
 			alloc("backup stopped", "stop", "complete", later, func(a *api.Allocation) { a.Job.Type = new("sysbatch") }),
+			alloc("backup stops", "stop", "running", later, func(a *api.Allocation) { a.Job.Type = new("sysbatch") }),
+			alloc("agent stops", "stop", "running", later, func(a *api.Allocation) { a.Job.Type = new("system") }),
+			alloc("agent is to stop", "run", "running", later, func(a *api.Allocation) {
+				a.Job.Type, a.DesiredTransition.Migrate = new("system"), new(true)
+			}),
+			alloc("stops", "stop", "running", later, func(a *api.Allocation) { a.NextAllocation = "other" }),
 		},
 	})
 	d, err := n.Detail(t.Context(), "n1")
 	if err != nil {
 		t.Fatal(err)
 	}
+	var rest []string
+	for _, a := range d.Rest {
+		rest = append(rest, a.ID)
+	}
 	if len(d.Allocs) != 1 || d.Allocs[0].ID != "runs" || len(d.Stopped) != 1 || d.Stopped[0].ID != "stopped" ||
-		len(d.Sysbatch) != 1 || d.Sysbatch[0].ID != "backup" || d.Stopped[0].Name != "web.g[0]" || d.Stopped[0].CreateIndex != 7 || !d.DrainEnded.Equal(later) {
+		!slices.Equal(rest, []string{"backup", "backup stops", "agent stops", "agent is to stop", "stops"}) || !d.DrainStarted.Equal(start) || d.Stopped[0].Name != "web.g[0]" || d.Stopped[0].CreateIndex != 7 || !d.DrainEnded.Equal(later) {
 		t.Fatalf("detail: %+v", d)
 	}
 }

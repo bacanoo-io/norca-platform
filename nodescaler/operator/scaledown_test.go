@@ -175,7 +175,7 @@ func TestScaleDown_EmptySelector(t *testing.T) {
 // A run of a sysbatch job is work that must not be cut off: this selector drains nothing.
 func TestScaleDown_EmptySelectorSysbatch(t *testing.T) {
 	extra := map[string]any{"policy": map[string]any{"scale_down": map[string]any{"selector": "empty"}}}
-	runs := NodeDetail{Ready: true, Eligible: true, Sysbatch: allocs("backup", 1)}
+	runs := NodeDetail{Ready: true, Eligible: true, Rest: allocs("backup", 1)}
 	t.Run("on each node", func(t *testing.T) {
 		e, insts := grown(t, 2, extra)
 		for _, inst := range insts {

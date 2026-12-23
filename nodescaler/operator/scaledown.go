@@ -342,7 +342,7 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 			continue
 		}
 		if spec.selector() == selectorEmpty && !d.isEmpty() {
-			reasons = append(reasons, fmt.Sprintf("%s: %d allocations (selector empty)", node.Name, len(d.Allocs)+len(d.Sysbatch)))
+			reasons = append(reasons, fmt.Sprintf("%s: %d allocations (selector empty)", node.Name, len(d.Allocs)+len(d.Rest)))
 			continue
 		}
 		cands = append(cands, candidate{inst, node, d.Allocs})
@@ -540,6 +540,8 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 		}
 		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
+		case isComplete(d) && len(d.Allocs)+len(waiting) == 0 && d.isEnding(spec, now):
+			// Its agents are still to stop.
 		case isComplete(d) && len(d.Allocs)+len(waiting) == 0:
 			m.Phase, m.Started = phaseDeleting, now
 			r.deleteInstance(ctx, obj, client, group, o, m, now)

@@ -742,17 +742,19 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 			waiting, err = r.Nodes.Unplaced(ctx, d.Stopped, m.Before)
 		}
 		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
+		isAtLimit := !m.Expires.IsZero() && !now.Before(m.Expires)
 		switch {
 		case errors.Is(err, ErrNodeNotFound):
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case err != nil:
 			r.rollFailed(ctx, obj, "reading a node failed", m.Node, err)
+		case isComplete(d) && len(d.Allocs)+len(waiting) == 0 && !isAtLimit && d.isEnding(spec, now):
+			// Its agents are still to stop.
 		case isComplete(d) && len(d.Allocs)+len(waiting) == 0:
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case isComplete(d) && !isOverdue && (len(waiting) == 0 || now.Sub(d.DrainEnded) < placeWait):
 			// The scheduler still has to look for a place.
-		case isOverdue && !m.Expires.IsZero() && !now.Before(m.Expires),
-			len(waiting) > 0 && !m.Expires.IsZero() && !now.Before(m.Expires):
+		case isAtLimit && (isOverdue || len(waiting) > 0):
 			// The end of its certificate would take the node anyway.
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 			if left := slices.Concat(d.Allocs, waiting); m.Phase == phaseDeleted && len(left) > 0 {

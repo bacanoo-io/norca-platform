@@ -273,14 +273,14 @@ func TestRollout_AgeWaitsForEmpty(t *testing.T) {
 		t.Fatalf("the old instance went with work on it: %d instances", len(e.instances()))
 	}
 	e.nodes.mu.Lock()
-	e.nodes.detail(old).Allocs, e.nodes.detail(old).Sysbatch = nil, allocs("backup", 1)
+	e.nodes.detail(old).Allocs, e.nodes.detail(old).Rest = nil, allocs("backup", 1)
 	e.nodes.mu.Unlock()
 	e.reconcile()
 	if len(e.instances()) != 2 {
 		t.Fatalf("the old instance went with a sysbatch run on it: %d instances", len(e.instances()))
 	}
 	e.nodes.mu.Lock()
-	e.nodes.detail(old).Sysbatch = nil
+	e.nodes.detail(old).Rest = nil
 	e.nodes.mu.Unlock()
 	e.reconcile()
 	if len(e.instances()) != 1 {

@@ -155,20 +155,30 @@ type NodeDetail struct {
 	// Allocs are the allocations that have not finished, those of system
 	// jobs left out: they run on every node and do not make it busy.
 	Allocs []NodeAlloc
-	// Sysbatch are the allocations of sysbatch jobs that have not finished. They need no
-	// other place, so they are not in Allocs, but the end of the node cuts them off: a
-	// drain waits for them, and without a drain the operator does (isEmpty).
-	Sysbatch []NodeAlloc
+	// Rest are the other allocations that still run there and end before the node goes:
+	// those of sysbatch jobs, and those of any job that were told to stop and have not
+	// stopped yet. They need no other place, but the end of the node cuts them off. A
+	// system allocation that nobody told to stop runs as long as its node and is left out.
+	Rest []NodeAlloc
 	// Stopped are the allocations that the last drain stopped, those of system
 	// jobs left out, and DrainEnded is when it was complete, else zero. The
 	// scheduler stops the work of a drained node also when it has no other place
 	// for it (Unplaced).
-	Stopped    []NodeAlloc
-	DrainEnded time.Time
+	Stopped []NodeAlloc
+	// DrainStarted is when the last drain began.
+	DrainStarted, DrainEnded time.Time
 }
 
-// isEmpty reports a node that can go without a drain.
-func (d *NodeDetail) isEmpty() bool { return len(d.Allocs)+len(d.Sysbatch) == 0 }
+// isEmpty reports a node on which nothing runs any more that ends before the node goes.
+func (d *NodeDetail) isEmpty() bool { return len(d.Allocs)+len(d.Rest) == 0 }
+
+// isEnding reports a drained node on which allocations are still to stop. The drain is
+// complete when the last ones, those of the system jobs, were told to: they may still write
+// their logs or hold a volume. A node that does not answer never says that they stopped, so
+// they have the time of the whole drain and no more.
+func (d *NodeDetail) isEnding(spec *groupSpec, now time.Time) bool {
+	return len(d.Rest) > 0 && now.Before(d.DrainStarted.Add(spec.drainDeadline()+drainGrace))
+}
 
 // NodeAlloc is an allocation on a node.
 type NodeAlloc struct {
@@ -252,9 +262,8 @@ func (n *APINodes) Detail(ctx context.Context, nodeID string) (*NodeDetail, erro
 		Eligible: node.SchedulingEligibility == api.NodeSchedulingEligible,
 		Draining: node.DrainStrategy != nil,
 	}
-	var drainStarted time.Time
 	if node.LastDrain != nil {
-		d.LastDrain, drainStarted = string(node.LastDrain.Status), node.LastDrain.StartedAt
+		d.LastDrain, d.DrainStarted = string(node.LastDrain.Status), node.LastDrain.StartedAt
 		if node.LastDrain.Status == api.DrainStatusComplete {
 			d.DrainEnded = node.LastDrain.UpdatedAt
 		}
@@ -268,19 +277,18 @@ func (n *APINodes) Detail(ctx context.Context, nodeID string) (*NodeDetail, erro
 		if a.Job != nil && a.Job.Type != nil {
 			jobType = *a.Job.Type
 		}
-		if jobType == api.JobTypeSystem {
-			continue
-		}
+		isAgent := jobType == api.JobTypeSystem || jobType == api.JobTypeSysbatch
+		isRunning := a.ClientStatus == api.AllocClientStatusPending || a.ClientStatus == api.AllocClientStatusRunning
+		isToStop := a.DesiredStatus != api.AllocDesiredStatusRun || a.DesiredTransition.ShouldMigrate()
 		na := NodeAlloc{ID: a.ID, Namespace: a.Namespace, JobID: a.JobID, Group: a.TaskGroup, Name: a.Name, CreateIndex: a.CreateIndex}
 		switch {
-		case jobType == api.JobTypeSysbatch:
-			if isWorking(a.DesiredStatus, a.ClientStatus) {
-				d.Sysbatch = append(d.Sysbatch, na)
-			}
-		case isWorking(a.DesiredStatus, a.ClientStatus):
+		case !isAgent && isWorking(a.DesiredStatus, a.ClientStatus):
 			d.Allocs = append(d.Allocs, na)
-		case a.DesiredStatus == api.AllocDesiredStatusStop && a.DesiredTransition.ShouldMigrate() &&
-			a.NextAllocation == "" && !drainStarted.IsZero() && !time.Unix(0, a.ModifyTime).Before(drainStarted):
+		case isRunning && (isToStop || jobType == api.JobTypeSysbatch):
+			d.Rest = append(d.Rest, na)
+		}
+		if !isAgent && a.DesiredStatus == api.AllocDesiredStatusStop && a.DesiredTransition.ShouldMigrate() &&
+			a.NextAllocation == "" && !d.DrainStarted.IsZero() && !time.Unix(0, a.ModifyTime).Before(d.DrainStarted) {
 			d.Stopped = append(d.Stopped, na)
 		}
 	}
