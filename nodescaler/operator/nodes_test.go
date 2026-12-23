@@ -61,6 +61,10 @@ func TestAPINodes_DetailOfADrainedNode(t *testing.T) {
 			alloc("replaced", "stop", "complete", later, func(a *api.Allocation) { a.NextAllocation = "other" }),
 			alloc("not by a drain", "stop", "complete", later, func(a *api.Allocation) { a.DesiredTransition.Migrate = nil }),
 			alloc("system", "stop", "complete", later, func(a *api.Allocation) { a.Job.Type = new("system") }),
+			alloc("agent", "run", "running", later, func(a *api.Allocation) { a.Job.Type = new("system") }),
+			alloc("backup", "run", "running", later, func(a *api.Allocation) { a.Job.Type = new("sysbatch") }),
+			alloc("backup done", "run", "complete", later, func(a *api.Allocation) { a.Job.Type = new("sysbatch") }),
+			alloc("backup stopped", "stop", "complete", later, func(a *api.Allocation) { a.Job.Type = new("sysbatch") }),
 		},
 	})
 	d, err := n.Detail(t.Context(), "n1")
@@ -68,7 +72,7 @@ func TestAPINodes_DetailOfADrainedNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(d.Allocs) != 1 || d.Allocs[0].ID != "runs" || len(d.Stopped) != 1 || d.Stopped[0].ID != "stopped" ||
-		d.Stopped[0].Name != "web.g[0]" || d.Stopped[0].CreateIndex != 7 || !d.DrainEnded.Equal(later) {
+		len(d.Sysbatch) != 1 || d.Sysbatch[0].ID != "backup" || d.Stopped[0].Name != "web.g[0]" || d.Stopped[0].CreateIndex != 7 || !d.DrainEnded.Equal(later) {
 		t.Fatalf("detail: %+v", d)
 	}
 }

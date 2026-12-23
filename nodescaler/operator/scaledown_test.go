@@ -172,6 +172,34 @@ func TestScaleDown_EmptySelector(t *testing.T) {
 	}
 }
 
+// A run of a sysbatch job is work that must not be cut off: this selector drains nothing.
+func TestScaleDown_EmptySelectorSysbatch(t *testing.T) {
+	extra := map[string]any{"policy": map[string]any{"scale_down": map[string]any{"selector": "empty"}}}
+	runs := NodeDetail{Ready: true, Eligible: true, Sysbatch: allocs("backup", 1)}
+	t.Run("on each node", func(t *testing.T) {
+		e, insts := grown(t, 2, extra)
+		for _, inst := range insts {
+			e.nodes.setDetail("node-"+inst.Name, runs)
+		}
+		e.putGroup(1, extra)
+		e.reconcile()
+		if len(e.nodes.madeIneligible()) != 0 || !e.hasEvent(CondScaleDownBlocked) {
+			t.Fatalf("ineligible %v, status %v", e.nodes.madeIneligible(), e.status())
+		}
+	})
+	t.Run("it starts in the settle time", func(t *testing.T) {
+		e, _ := grown(t, 2, extra)
+		e.putGroup(1, extra)
+		e.reconcile()
+		e.nodes.setDetail(e.nodes.madeIneligible()[0], runs)
+		e.advance(settleTime + time.Second)
+		e.reconcile()
+		if len(e.instances()) != 2 || !e.hasEvent("NodeNotEmpty") {
+			t.Fatalf("instances %d, status %v", len(e.instances()), e.status())
+		}
+	})
+}
+
 func TestScaleDown_Veto(t *testing.T) {
 	e, insts := grown(t, 2, nil)
 	// One node is protected, the other holds work that can't go elsewhere.

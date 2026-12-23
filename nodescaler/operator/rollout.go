@@ -716,7 +716,7 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case err != nil:
 			r.rollFailed(ctx, obj, "reading a node failed", m.Node, err)
-		case len(d.Allocs) == 0:
+		case d.isEmpty():
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case !m.Expires.IsZero() && !now.Before(m.Expires):
 			// The hard limit came while it emptied by itself: drained.

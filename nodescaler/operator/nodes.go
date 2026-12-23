@@ -152,6 +152,10 @@ type NodeDetail struct {
 	// Allocs are the allocations that have not finished, those of system
 	// jobs left out: they run on every node and do not make it busy.
 	Allocs []NodeAlloc
+	// Sysbatch are the allocations of sysbatch jobs that have not finished. They need no
+	// other place, so they are not in Allocs, but the end of the node cuts them off: a
+	// drain waits for them, and without a drain the operator does (isEmpty).
+	Sysbatch []NodeAlloc
 	// Stopped are the allocations that the last drain stopped, those of system
 	// jobs left out, and DrainEnded is when it was complete, else zero. The
 	// scheduler stops the work of a drained node also when it has no other place
@@ -159,6 +163,9 @@ type NodeDetail struct {
 	Stopped    []NodeAlloc
 	DrainEnded time.Time
 }
+
+// isEmpty reports a node that can go without a drain.
+func (d *NodeDetail) isEmpty() bool { return len(d.Allocs)+len(d.Sysbatch) == 0 }
 
 // NodeAlloc is an allocation on a node.
 type NodeAlloc struct {
@@ -254,11 +261,19 @@ func (n *APINodes) Detail(ctx context.Context, nodeID string) (*NodeDetail, erro
 		return nil, err
 	}
 	for _, a := range allocs {
-		if a.Job != nil && a.Job.Type != nil && (*a.Job.Type == api.JobTypeSystem || *a.Job.Type == api.JobTypeSysbatch) {
+		jobType := ""
+		if a.Job != nil && a.Job.Type != nil {
+			jobType = *a.Job.Type
+		}
+		if jobType == api.JobTypeSystem {
 			continue
 		}
 		na := NodeAlloc{ID: a.ID, Namespace: a.Namespace, JobID: a.JobID, Group: a.TaskGroup, Name: a.Name, CreateIndex: a.CreateIndex}
 		switch {
+		case jobType == api.JobTypeSysbatch:
+			if isWorking(a.DesiredStatus, a.ClientStatus) {
+				d.Sysbatch = append(d.Sysbatch, na)
+			}
 		case isWorking(a.DesiredStatus, a.ClientStatus):
 			d.Allocs = append(d.Allocs, na)
 		case a.DesiredStatus == api.AllocDesiredStatusStop && a.DesiredTransition.ShouldMigrate() &&

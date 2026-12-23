@@ -335,8 +335,8 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 			reasons = append(reasons, left.message())
 			continue
 		}
-		if spec.selector() == selectorEmpty && len(d.Allocs) > 0 {
-			reasons = append(reasons, fmt.Sprintf("%s: %d allocations (selector empty)", node.Name, len(d.Allocs)))
+		if spec.selector() == selectorEmpty && !d.isEmpty() {
+			reasons = append(reasons, fmt.Sprintf("%s: %d allocations (selector empty)", node.Name, len(d.Allocs)+len(d.Sysbatch)))
 			continue
 		}
 		cands = append(cands, candidate{inst, node, d.Allocs})
@@ -496,7 +496,7 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			r.downFailed(ctx, obj, "reading a node failed", m.Node, err)
 			return
 		}
-		if len(d.Allocs) > 0 {
+		if !d.isEmpty() {
 			// Work arrived before the ineligibility: the node stays.
 			if err := r.giveBack(ctx, m.Node, m.Held, false); err != nil {
 				r.downFailed(ctx, obj, "giving a node back failed", m.Node, err)
