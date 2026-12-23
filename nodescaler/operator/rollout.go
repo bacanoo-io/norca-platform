@@ -133,6 +133,7 @@ type replacement struct {
 	Busy bool
 	// Before is what was kept of the work before the drain (drain_before.go).
 	Before []GroupBefore
+	mark   drainMark
 	// waits says what a node that gets empty by itself is waited for.
 	waits string
 }
@@ -158,6 +159,7 @@ func (m *replacement) doc() map[string]any {
 	if len(m.Before) > 0 {
 		d["before"] = beforeDocs(m.Before)
 	}
+	m.mark.put(d)
 	return d
 }
 
@@ -169,7 +171,7 @@ func readReplacement(d map[string]any) *replacement {
 	m.Drain, _ = d["drain"].(bool)
 	m.Held, _ = d["held"].(bool)
 	m.Busy, _ = d["busy"].(bool)
-	m.Before = readBefore(d["before"])
+	m.Before, m.mark = readBefore(d["before"]), readDrainMark(d)
 	m.Since, _ = time.Parse(time.RFC3339, str("since"))
 	m.Started, _ = time.Parse(time.RFC3339, str("started"))
 	m.Expires, _ = time.Parse(time.RFC3339, str("expires"))
@@ -465,9 +467,7 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 		case drain:
 			// An edge node leaves the load balancers before the drain.
 			m.Phase = phaseLeaving
-			if err = r.Nodes.SetIneligible(ctx, c.node.ID); err == nil {
-				r.startDrain(ctx, obj, spec, m, now)
-			}
+			err = r.Nodes.SetIneligible(ctx, c.node.ID)
 		default:
 			m.Phase = phaseEmptying
 			err = r.Nodes.SetIneligible(ctx, c.node.ID)
@@ -489,6 +489,9 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 		r.event(ctx, obj, api.ObjectEventTypeNormal, "Replacing",
 			fmt.Sprintf("node %s of instance %s is replaced (%s): %s", c.node.Name, c.inst.ID, c.reason, how))
 		ro.Replacing = append(ro.Replacing, m)
+		if m.Phase == phaseLeaving {
+			r.startDrain(ctx, obj, spec, ro, m, now)
+		}
 		if !surge {
 			removing++
 		}
@@ -734,14 +737,14 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 			r.event(ctx, obj, api.ObjectEventTypeNormal, "Replacing",
 				fmt.Sprintf("node %s reached its hard age limit and is drained", m.NodeName))
 			m.Drain, m.Phase, m.Started = true, phaseLeaving, now
-			r.startDrain(ctx, obj, spec, m, now)
+			r.startDrain(ctx, obj, spec, ro, m, now)
 		default:
 			left := slices.Concat(d.Allocs, d.Rest)
 			m.waits = fmt.Sprintf("%d allocations to end: %s", len(left), allocNames(left))
 		}
 
 	case phaseLeaving:
-		r.startDrain(ctx, obj, spec, m, now)
+		r.startDrain(ctx, obj, spec, ro, m, now)
 
 	case phaseDraining:
 		d, err := r.Nodes.Detail(ctx, m.Node)
@@ -860,21 +863,21 @@ func (r *Reconciler) emptyOld(ctx context.Context, obj *api.CustomObject, spec *
 		}
 	}
 	m.Phase, m.Started, m.Busy = phaseLeaving, now, false
-	r.startDrain(ctx, obj, spec, m, now)
+	r.startDrain(ctx, obj, spec, ro, m, now)
 }
 
 // startDrain drains the old node of a replacement in phase leaving, once it
 // left the load balancers (edge.go).
-func (r *Reconciler) startDrain(ctx context.Context, obj *api.CustomObject, spec *groupSpec, m *replacement, now time.Time) {
+func (r *Reconciler) startDrain(ctx context.Context, obj *api.CustomObject, spec *groupSpec, ro *rollout, m *replacement, now time.Time) {
 	if done, _ := r.leaveTraffic(ctx, obj, spec, m.Node, m.NodeName, m.Started, now); !done {
 		return
 	}
-	before, err := r.drain(ctx, m.Node, spec)
+	started, err := r.drain(ctx, obj, m.Node, spec, &m.mark, &m.Before, func(status map[string]any) { status["rollout"] = ro.doc() })
 	if err != nil {
 		r.rollFailed(ctx, obj, "starting a drain failed", m.Node, err)
 		return
 	}
-	m.Phase, m.Started, m.Before = phaseDraining, now, before
+	m.Phase, m.Started = phaseDraining, started
 	r.event(ctx, obj, api.ObjectEventTypeNormal, "Replacing",
 		fmt.Sprintf("node %s is drained (deadline %s)", m.NodeName, spec.drainDeadline()))
 }

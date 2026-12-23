@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/bacanoo-io/norca/norca/api"
 )
@@ -19,9 +20,13 @@ import (
 //
 // Later nobody can tell which names were free at the drain: the servers forget what
 // ended, the count changes and the job gets new versions. So the operator writes the free
-// names into the status of the group when it starts the drain, and compares only what
+// names into the status of the group before it starts the drain, and compares only what
 // runs. Groups that ran their count have no free name and are not kept, which is nearly
 // all. What is not kept holds the node: the work of a name then needs a successor.
+//
+// The drain starts only when that is stored. When the next status write is lost, the
+// operator finds the drain that it started by the mark written with the names (drainMark),
+// and does not start it again: the servers would count the stopped work from the new start.
 
 const (
 	// maxBefore is how many groups are kept for a node, maxNames how many names for each
@@ -182,18 +187,47 @@ func findBefore(before []GroupBefore, a NodeAlloc) *GroupBefore {
 	return &before[i]
 }
 
-// drain starts the drain of a node, and returns what to keep of its work.
-func (r *Reconciler) drain(ctx context.Context, nodeID string, spec *groupSpec) ([]GroupBefore, error) {
-	var before []GroupBefore
-	d, err := r.Nodes.Detail(ctx, nodeID)
-	if err == nil {
-		before, err = r.Nodes.Before(ctx, d.Allocs)
+// drainMark says in the status that a drain of the node is about to start.
+type drainMark struct {
+	isSet bool
+	last  time.Time // when the last drain before it started, zero without one
+}
+
+func (m drainMark) put(doc map[string]any) {
+	if m.isSet {
+		doc["lastDrain"] = m.last.UTC().Format(time.RFC3339Nano)
 	}
+}
+
+func readDrainMark(doc map[string]any) drainMark {
+	s, isSet := doc["lastDrain"].(string)
+	last, _ := time.Parse(time.RFC3339Nano, s)
+	return drainMark{isSet: isSet, last: last}
+}
+
+// drain starts the drain of a node, and returns when it started. It sets before to what
+// to keep of the work and mark, and writes both down first: put sets them in the status.
+// Without that write the drain does not start. With a mark that is set already, a drain
+// that began since then is the one it was set for.
+func (r *Reconciler) drain(ctx context.Context, obj *api.CustomObject, nodeID string, spec *groupSpec, mark *drainMark,
+	before *[]GroupBefore, put func(status map[string]any)) (time.Time, error) {
+
+	d, err := r.Nodes.Detail(ctx, nodeID)
 	if err != nil {
+		return time.Time{}, err
+	}
+	if mark.isSet && !d.DrainStarted.Equal(mark.last) {
+		return d.DrainStarted, nil
+	}
+	if *before, err = r.Nodes.Before(ctx, d.Allocs); err != nil {
 		// The drain goes on: without it, each allocation needs a successor.
 		r.log.Warn("reading the work of a node before its drain failed", "node", nodeID, "error", err)
 	}
-	return before, r.Nodes.Drain(ctx, nodeID, spec.drainDeadline())
+	*mark = drainMark{isSet: true, last: d.DrainStarted}
+	if err := r.writeStatus(ctx, obj, put); err != nil {
+		return time.Time{}, err
+	}
+	return r.now(), r.Nodes.Drain(ctx, nodeID, spec.drainDeadline())
 }
 
 func beforeDocs(before []GroupBefore) []any {

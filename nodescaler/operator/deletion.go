@@ -465,14 +465,18 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 		}
 		return false, why
 	}
-	before, err := r.drain(ctx, node.ID, spec)
+	// A drain that began is found by state.Held (takeOut), not by a mark.
+	var before []GroupBefore
+	_, err = r.drain(ctx, obj, node.ID, spec, &drainMark{}, &before, func(status map[string]any) {
+		delete(state.Before, node.ID)
+		if len(before) > 0 && len(state.Before) < maxNodesBefore {
+			state.Before[node.ID] = before
+		}
+		status["deletion"] = state.doc()
+	})
 	if err != nil {
 		r.deletionFailed(ctx, obj, "starting a drain failed", node.ID, err)
 		return false, fmt.Sprintf("node %s: %v", node.Name, err)
-	}
-	delete(state.Before, node.ID)
-	if len(before) > 0 && len(state.Before) < maxNodesBefore {
-		state.Before[node.ID] = before
 	}
 	r.event(ctx, obj, api.ObjectEventTypeNormal, "DrainStarted",
 		fmt.Sprintf("node %s of the deleted node group is drained (deadline %s)", node.Name, spec.drainDeadline()))

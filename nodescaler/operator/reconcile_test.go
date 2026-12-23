@@ -31,6 +31,7 @@ type fakeNodes struct {
 	ineligible []string
 	details    map[string]*NodeDetail
 	drains     []string
+	onDrain    func() // called after each start of a drain
 	canceled   []string
 	stopped    []string // drains stopped, the node left ineligible
 	purged     []string
@@ -214,8 +215,14 @@ func (f *fakeNodes) Drain(_ context.Context, id string, _ time.Duration) error {
 	defer f.mu.Unlock()
 	f.drains = append(f.drains, id)
 	d := f.detail(id)
+	if !d.Draining {
+		d.DrainStarted = time.Now()
+	}
 	d.Draining, d.LastDrain = true, "draining"
 	f.setEligible(id, false)
+	if f.onDrain != nil {
+		f.onDrain()
+	}
 	return nil
 }
 

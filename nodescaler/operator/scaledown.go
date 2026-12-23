@@ -94,6 +94,7 @@ type removal struct {
 	Held bool
 	// Before is what was kept of the work before the drain (drain_before.go).
 	Before []GroupBefore
+	mark   drainMark
 }
 
 func (m *removal) doc() map[string]any {
@@ -113,8 +114,12 @@ func (m *removal) doc() map[string]any {
 	if len(m.Before) > 0 {
 		d["before"] = beforeDocs(m.Before)
 	}
+	m.mark.put(d)
 	return d
 }
+
+// put sets the removal in the status.
+func (m *removal) put(status map[string]any) { status["removal"] = m.doc() }
 
 func readRemoval(status map[string]any) *removal {
 	d, ok := status["removal"].(map[string]any)
@@ -126,7 +131,7 @@ func readRemoval(status map[string]any) *removal {
 	m.Started, _ = time.Parse(time.RFC3339, str("started"))
 	m.SettleUntil, _ = time.Parse(time.RFC3339Nano, str("settleUntil"))
 	m.Held, _ = d["held"].(bool)
-	m.Before = readBefore(d["before"])
+	m.Before, m.mark = readBefore(d["before"]), readDrainMark(d)
 	if m.Instance == "" {
 		return nil
 	}
@@ -290,7 +295,8 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 			res.requeue = leaveCheck
 			break
 		}
-		if m.Before, err = r.drain(ctx, node.ID, spec); err != nil {
+		m.Phase = phaseLeaving
+		if m.Started, err = r.drain(ctx, obj, node.ID, spec, &m.mark, &m.Before, m.put); err != nil {
 			r.downFailed(ctx, obj, "starting a drain failed", node.ID, err)
 			res.requeue = r.cfg.RetryAfter
 			return res
@@ -442,7 +448,7 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 	// stays.
 	if inst != nil && (m.Phase == phaseLeaving || m.Phase == phaseDraining || m.Phase == phaseSettling) && live <= want {
 		if m.Node != "" {
-			if err := r.giveBack(ctx, m.Node, m.Held, m.Phase == phaseDraining); err != nil {
+			if err := r.giveBack(ctx, m.Node, m.Held, m.Phase == phaseDraining || m.mark.isSet); err != nil {
 				r.downFailed(ctx, obj, "giving a node back failed", m.Node, err)
 				return
 			}
@@ -488,12 +494,12 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			res.requeue = leaveCheck
 			return
 		}
-		before, err := r.drain(ctx, m.Node, spec)
+		started, err := r.drain(ctx, obj, m.Node, spec, &m.mark, &m.Before, m.put)
 		if err != nil {
 			r.downFailed(ctx, obj, "starting a drain failed", m.Node, err)
 			return
 		}
-		m.Phase, m.Started, m.Before = phaseDraining, now, before
+		m.Phase, m.Started = phaseDraining, started
 		r.event(ctx, obj, api.ObjectEventTypeNormal, "ScaleDown",
 			fmt.Sprintf("node %s of instance %s is drained (deadline %s)", m.Name, m.Instance, spec.drainDeadline()))
 

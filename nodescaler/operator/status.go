@@ -41,8 +41,10 @@ type condition struct {
 // object. The status is shared: the autoscaler writes status.decision, and a
 // status write replaces the whole status, so the fields are set on the
 // status as it is read, and written with the index it was read at; a write
-// that loses is done again on the object read again.
+// that loses is done again on the object read again. obj gets what was written, so a later
+// write of the same look starts from it.
 func (r *Reconciler) writeStatus(ctx context.Context, obj *api.CustomObject, set func(status map[string]any)) error {
+	given := obj
 	for attempt := 0; ; attempt++ {
 		status := normalize(obj.Status)
 		set(status)
@@ -56,11 +58,12 @@ func (r *Reconciler) writeStatus(ctx context.Context, obj *api.CustomObject, set
 		if err := r.leading(ctx); err != nil {
 			return err
 		}
-		_, err := r.Objects.UpdateObjectStatus(ctx, NodeGroupKind, obj.Namespace, obj.Name, status, obj.ModifyIndex)
+		written, err := r.Objects.UpdateObjectStatus(ctx, NodeGroupKind, obj.Namespace, obj.Name, status, obj.ModifyIndex)
 		if err == nil || !errors.Is(err, controller.ErrConflict) || attempt >= maxStatusRetries {
 			if err != nil {
 				return fmt.Errorf("writing the status of node group %s: %w", obj.Name, err)
 			}
+			given.Status, given.ModifyIndex = written.Status, written.ModifyIndex
 			return nil
 		}
 		fresh, err := r.Objects.ReadObject(ctx, NodeGroupKind, obj.Namespace, obj.Name)
