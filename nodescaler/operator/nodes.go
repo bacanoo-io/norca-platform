@@ -4,6 +4,7 @@
 package operator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -166,6 +167,8 @@ type NodeAlloc struct {
 	// CreateIndex tells which of the two is newer.
 	Name        string
 	CreateIndex uint64
+	// Drained is when the drain that stopped it began, zero when it was not stopped.
+	Drained time.Time
 }
 
 // APINodes lists the nodes with the Norca API. The node list has no meta, so
@@ -260,6 +263,7 @@ func (n *APINodes) Detail(ctx context.Context, nodeID string) (*NodeDetail, erro
 			d.Allocs = append(d.Allocs, na)
 		case a.DesiredStatus == api.AllocDesiredStatusStop && a.DesiredTransition.ShouldMigrate() &&
 			a.NextAllocation == "" && !drainStarted.IsZero() && !time.Unix(0, a.ModifyTime).Before(drainStarted):
+			na.Drained = drainStarted
 			d.Stopped = append(d.Stopped, na)
 		}
 	}
@@ -425,6 +429,9 @@ func (n *APINodes) Replaceable(ctx context.Context, alloc NodeAlloc, nodeID stri
 // or group is gone or stopped, or runs its count without it. A batch job does not run
 // its count for ever: what the drain ended counts as done or is placed again, and only
 // in the second case an evaluation of its group is left.
+//
+// A group that ran less than its count before the drain, its quota is full say, may get
+// an allocation of another name on the room that got free. Then the drain lost nothing.
 func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAlloc, error) {
 	type jobKey struct{ namespace, id string }
 	byJob := map[jobKey][]NodeAlloc{}
@@ -474,13 +481,79 @@ func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAll
 				working[a.TaskGroup]++
 			}
 		}
+		others := map[string]int{}
 		for _, a := range byJob[k] {
-			if newest[a.Name] <= a.CreateIndex && working[a.Group] < counts[a.Group] && isWaiting(a.Group) {
-				unplaced = append(unplaced, a)
+			if newest[a.Name] > a.CreateIndex || working[a.Group] >= counts[a.Group] || !isWaiting(a.Group) {
+				continue
 			}
+			if _, ok := others[a.Group]; !ok {
+				others[a.Group] = otherNames(allocs, byJob[k], a.Group)
+			}
+			if others[a.Group] > 0 {
+				others[a.Group]--
+				continue
+			}
+			unplaced = append(unplaced, a)
 		}
 	}
 	return unplaced, nil
+}
+
+// otherNames returns how many allocations of the group took the room of the stopped ones
+// under a name that did not run when the drain began. One that replaces work which ended
+// since then does not count, and one of another version of the job neither: it may come
+// from a higher count. Other work of the group that was stopped since then and has no
+// successor comes first. When in doubt the number is too low, which holds the node.
+func otherNames(allocs []*api.AllocationListStub, stopped []NodeAlloc, group string) int {
+	var began time.Time
+	own := map[string]bool{}
+	for _, a := range stopped {
+		if a.Group != group {
+			continue
+		}
+		if a.Drained.IsZero() {
+			return 0 // the status of an earlier version does not know
+		}
+		own[a.Name] = true
+		if a.Drained.After(began) {
+			began = a.Drained
+		}
+	}
+	version, isKnown := uint64(0), false
+	byName := map[string][]*api.AllocationListStub{}
+	for _, a := range allocs {
+		if a.TaskGroup != group {
+			continue
+		}
+		if own[a.Name] {
+			if slices.ContainsFunc(stopped, func(b NodeAlloc) bool { return b.ID == a.ID }) {
+				version, isKnown = max(version, a.JobVersion), true
+			}
+			continue
+		}
+		byName[a.Name] = append(byName[a.Name], a)
+	}
+	if !isKnown {
+		return 0
+	}
+	n := 0
+	for _, list := range byName {
+		slices.SortFunc(list, func(a, b *api.AllocationListStub) int { return cmp.Compare(a.CreateIndex, b.CreateIndex) })
+		ranBefore := false // work of the name ran or started when the drain began
+		for _, a := range list {
+			if time.Unix(0, a.CreateTime).Before(began) {
+				ranBefore = ranBefore || isWorking(a.DesiredStatus, a.ClientStatus) || !time.Unix(0, a.ModifyTime).Before(began)
+			}
+		}
+		last := list[len(list)-1]
+		switch isNew := !time.Unix(0, last.CreateTime).Before(began); {
+		case !ranBefore && isNew && last.JobVersion == version:
+			n++
+		case ranBefore && !isNew && last.DesiredStatus == api.AllocDesiredStatusStop:
+			n-- // it waits for a place as well
+		}
+	}
+	return max(n, 0)
 }
 
 // isToPlace reports whether the servers still want to place work of the group: with an

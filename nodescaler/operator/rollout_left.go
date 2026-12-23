@@ -131,8 +131,12 @@ func readLeft(rollout map[string]any) []leftNode {
 func allocDocs(allocs []NodeAlloc) []any {
 	docs := make([]any, 0, len(allocs))
 	for _, a := range allocs {
-		docs = append(docs, map[string]any{"id": a.ID, "namespace": a.Namespace, "job": a.JobID, "group": a.Group,
-			"name": a.Name, "createIndex": a.CreateIndex})
+		d := map[string]any{"id": a.ID, "namespace": a.Namespace, "job": a.JobID, "group": a.Group,
+			"name": a.Name, "createIndex": a.CreateIndex}
+		if !a.Drained.IsZero() {
+			d["drained"] = a.Drained.UTC().Format(time.RFC3339Nano)
+		}
+		docs = append(docs, d)
 	}
 	return docs
 }
@@ -144,8 +148,10 @@ func readAllocs(v any) []NodeAlloc {
 	for _, item := range list {
 		d, _ := item.(map[string]any)
 		index, _ := d["createIndex"].(float64) // exact up to 2^53
-		allocs = append(allocs, NodeAlloc{ID: str(d, "id"), Namespace: str(d, "namespace"), JobID: str(d, "job"), Group: str(d, "group"),
-			Name: str(d, "name"), CreateIndex: uint64(index)})
+		a := NodeAlloc{ID: str(d, "id"), Namespace: str(d, "namespace"), JobID: str(d, "job"), Group: str(d, "group"),
+			Name: str(d, "name"), CreateIndex: uint64(index)}
+		a.Drained, _ = time.Parse(time.RFC3339Nano, str(d, "drained"))
+		allocs = append(allocs, a)
 	}
 	return allocs
 }

@@ -80,6 +80,7 @@ func TestAPINodes_Unplaced(t *testing.T) {
 		return &api.AllocationListStub{Name: name, TaskGroup: "g", CreateIndex: index, DesiredStatus: desired, ClientStatus: client}
 	}
 	old := alloc("g[0]", 5, "stop", "complete")
+	old.ID = "old"
 	answers := map[string]any{}
 	add := func(id string, j *api.Job, allocs ...*api.AllocationListStub) {
 		answers["/v1/job/"+id], answers["/v1/job/"+id+"/allocations"] = j, append(allocs, old)
@@ -106,18 +107,36 @@ func TestAPINodes_Unplaced(t *testing.T) {
 	batch("batch-pending", &api.Evaluation{Status: api.EvalStatusPending})
 	batch("batch-done", ended)
 	batch("batch-other-group", &api.Evaluation{Status: api.EvalStatusBlocked, FailedTGAllocs: failed("h")})
+	// The group ran less than its count before the drain. The place that got free may go
+	// to another name: then no work was lost.
+	drained := time.Unix(1000, 0)
+	at := func(a *api.AllocationListStub, version uint64, made, changed int) *api.AllocationListStub {
+		a.JobVersion, a.CreateTime, a.ModifyTime = version, drained.Add(time.Duration(made)*time.Second).UnixNano(),
+			drained.Add(time.Duration(changed)*time.Second).UnixNano()
+		return a
+	}
+	short := func(id string, others ...*api.AllocationListStub) {
+		add(id, job(3, false), append(others, alloc("g[1]", 6, "run", "running"))...)
+	}
+	short("another-name", at(alloc("g[2]", 9, "run", "running"), 0, 1, 1))
+	short("another-name-after-an-old-one", at(alloc("g[2]", 9, "run", "running"), 0, 1, 1), at(alloc("g[2]", 3, "stop", "complete"), 0, -9, -5))
+	short("made-before", at(alloc("g[2]", 9, "run", "running"), 0, -1, 1))
+	short("in-place-of-a-failed-one", at(alloc("g[2]", 9, "run", "running"), 0, 1, 1), at(alloc("g[2]", 6, "run", "failed"), 0, -9, 1))
+	short("in-place-of-another-drained-one", at(alloc("g[2]", 9, "run", "running"), 0, 1, 1), at(alloc("g[3]", 6, "stop", "complete"), 0, -9, 1))
+	short("another-version", at(alloc("g[2]", 9, "run", "running"), 1, 1, 1))
 	n := serveAPI(t, answers)
 
 	var stopped []NodeAlloc
-	for _, id := range []string{"waits", "batch-blocked", "batch-pending", "batch-done", "batch-other-group",
-		"placed", "done", "scaled-down", "no-group", "stopped", "gone"} {
-		stopped = append(stopped, NodeAlloc{ID: id, Namespace: "default", JobID: id, Group: "g", Name: "g[0]", CreateIndex: 5})
+	for _, id := range []string{"waits", "batch-blocked", "batch-pending", "made-before", "in-place-of-a-failed-one",
+		"in-place-of-another-drained-one", "another-version", "batch-done", "batch-other-group",
+		"placed", "done", "scaled-down", "no-group", "stopped", "gone", "another-name", "another-name-after-an-old-one"} {
+		stopped = append(stopped, NodeAlloc{ID: "old", Namespace: "default", JobID: id, Group: "g", Name: "g[0]", CreateIndex: 5, Drained: drained})
 	}
 	got, err := n.Unplaced(t.Context(), stopped)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(got, stopped[:3]) {
+	if !slices.Equal(got, stopped[:7]) {
 		t.Fatalf("unplaced: %+v", got)
 	}
 }
