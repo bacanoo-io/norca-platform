@@ -202,6 +202,51 @@ func TestAskingFails(t *testing.T) {
 	}
 }
 
+// tooMany is the answer of a server that makes other plans.
+func tooMany(t *testing.T) error {
+	t.Helper()
+	_, err := planAnswer(t, 429, `the server makes 2 drain plans already, try again later`).DrainPlan(t.Context(), "n1")
+	if err == nil {
+		t.Fatal("no error")
+	}
+	return err
+}
+
+// A server that is busy will answer: the replacement waits for it, with one event.
+func TestRollout_WaitsForABusyServer(t *testing.T) {
+	e, old := askingRoll(t)
+	e.nodes.noPlace, e.nodes.planErr = nil, tooMany(t)
+	for range 60 {
+		e.advance(time.Minute)
+		e.reconcile()
+	}
+	if ro := e.rollout(); len(e.nodes.drains) != 0 || len(ro.Replacing) != 1 || ro.Backoff.Vetoes != 0 {
+		t.Fatalf("drains %v, rollout %+v", e.nodes.drains, e.status()["rollout"])
+	}
+	if n := len(e.eventsOf("ReplacementFailed")); n != 1 {
+		t.Fatalf("%d events", n)
+	}
+	e.nodes.planErr = nil
+	e.advance(time.Minute)
+	e.reconcile()
+	if !slices.Equal(e.nodes.drains, []string{old}) {
+		t.Fatalf("drains %v", e.nodes.drains)
+	}
+
+	// The hard limit ends the waiting too.
+	e, old = askingRoll(t)
+	e.nodes.planErr = tooMany(t)
+	e.advance(time.Minute)
+	e.reconcile()
+	doc := e.status()
+	doc["rollout"].(map[string]any)["replacing"].([]any)[0].(map[string]any)["expires"] = e.now.UTC().Format(time.RFC3339)
+	e.setStatus(doc)
+	e.reconcile()
+	if !slices.Equal(e.nodes.drains, []string{old}) {
+		t.Fatalf("drains at the hard limit %v", e.nodes.drains)
+	}
+}
+
 // severalAtATime is a group of 3 nodes, two of which are replaced at the same time. Both
 // run web, and there is one place for it.
 func severalAtATime(t *testing.T, setup func(e *env, ids []string)) (*env, []string) {

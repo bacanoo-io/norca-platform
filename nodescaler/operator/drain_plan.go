@@ -43,9 +43,9 @@ import (
 // second look after the drain is made always: a place can be lost in between.
 
 const (
-	// planTimeout is how long the operator waits for an answer. The servers end
-	// theirs after 10 seconds.
-	planTimeout = 15 * time.Second
+	// planTimeout is how long the operator waits for an answer. The servers begin
+	// theirs after 5 seconds at most, and end it after 10 more.
+	planTimeout = 20 * time.Second
 
 	// maxPlans is how many nodes are asked for at one look of a scale down and of a
 	// rollout, and maxDeletionPlans at one of a deletion.

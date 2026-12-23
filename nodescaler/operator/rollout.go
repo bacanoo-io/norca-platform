@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,11 +66,12 @@ import (
 // Once the new node is ready, the servers are asked whether the work of the old one
 // has another place (drain_plan.go). When it has none for placeWait, or the answer
 // does not come for drainGrace, the old node is not drained: it is given back and the
-// rollout backs off (NoOtherPlace, DrainNotChecked). A drain that ended with work left
-// on the node, or that hangs, gives the node back in the same way (DrainStuck). A
+// rollout backs off (NoOtherPlace, DrainNotChecked). Servers that are busy with other
+// questions (429) are asked again for as long as it takes. A drain that ended with work
+// left on the node, or that hangs, gives the node back in the same way (DrainStuck). A
 // node whose work has no other place is remembered (rollout_left.go) and raises
-// RollBlocked. At its hard limit a node
-// goes with the work that is left, which the event WorkStopped names.
+// RollBlocked. At its hard limit a node goes with the work that is left, which the event
+// WorkStopped names.
 //
 // A week before its hard limit (an eighth of its life for a short one) a node
 // not being replaced raises a Rolling event, once. RollBehind is raised early
@@ -127,6 +129,8 @@ type replacement struct {
 	// Asked is when the servers were asked first and did not say that the work of
 	// the node has another place.
 	Asked time.Time
+	// Busy says that the servers refused the last question because they had others.
+	Busy bool
 }
 
 func (m *replacement) doc() map[string]any {
@@ -144,6 +148,9 @@ func (m *replacement) doc() map[string]any {
 	if !m.Asked.IsZero() {
 		d["asked"] = m.Asked.UTC().Format(time.RFC3339)
 	}
+	if m.Busy {
+		d["busy"] = true
+	}
 	return d
 }
 
@@ -154,6 +161,7 @@ func readReplacement(d map[string]any) *replacement {
 	m.Surge, _ = d["surge"].(bool)
 	m.Drain, _ = d["drain"].(bool)
 	m.Held, _ = d["held"].(bool)
+	m.Busy, _ = d["busy"].(bool)
 	m.Since, _ = time.Parse(time.RFC3339, str("since"))
 	m.Started, _ = time.Parse(time.RFC3339, str("started"))
 	m.Expires, _ = time.Parse(time.RFC3339, str("expires"))
@@ -282,7 +290,11 @@ func (ro *rollout) conditions(spec *groupSpec, now time.Time) (condition, condit
 	case len(ro.Replacing) > 0:
 		var names []string
 		for _, m := range ro.Replacing {
-			names = append(names, fmt.Sprintf("%s (%s, %s)", m.NodeName, m.Reason, m.Phase))
+			phase := m.Phase
+			if m.Busy {
+				phase += ", the servers are too busy to say whether its work has another place"
+			}
+			names = append(names, fmt.Sprintf("%s (%s, %s)", m.NodeName, m.Reason, phase))
 		}
 		rolling = condition{Type: CondRolling, Status: "True", Reason: "Replacing",
 			Message: "replacing " + strings.Join(names, ", ")}
@@ -801,10 +813,18 @@ func (r *Reconciler) emptyOld(ctx context.Context, obj *api.CustomObject, spec *
 			return // the servers would promise its places to this node too
 		}
 		plan, err := r.askDrainPlan(ctx, m.Node)
+		wasBusy := m.Busy
+		m.Busy = isStatus(err, http.StatusTooManyRequests)
 		if m.Asked.IsZero() && (err != nil || !plan.isFree()) {
 			m.Asked = now
 		}
 		switch waited := now.Sub(m.Asked); {
+		case m.Busy:
+			if !wasBusy {
+				r.rollFailed(ctx, obj, "asking whether the work of a node has another place failed, the servers are asked again", m.Node, err)
+			}
+			m.Asked = now // an error after it has its whole time
+			return
 		case err != nil && waited < drainGrace:
 			r.rollFailed(ctx, obj, "asking whether the work of a node has another place failed", m.Node, err)
 			return
@@ -823,7 +843,7 @@ func (r *Reconciler) emptyOld(ctx context.Context, obj *api.CustomObject, spec *
 			return
 		}
 	}
-	m.Phase, m.Started = phaseLeaving, now
+	m.Phase, m.Started, m.Busy = phaseLeaving, now, false
 	r.startDrain(ctx, obj, spec, m, now)
 }
 

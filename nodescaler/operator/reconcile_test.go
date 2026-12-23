@@ -485,6 +485,13 @@ func (e *env) status() map[string]any {
 	return normalize(e.backend.GetObject(NodeGroupKind, "", "workers-dc1").Status)
 }
 
+func (e *env) setStatus(status map[string]any) {
+	e.t.Helper()
+	if _, err := e.backend.UpdateObjectStatus(context.Background(), NodeGroupKind, "", "workers-dc1", status, 0); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 func (e *env) instances() []provider.Instance {
 	g, err := e.mock.Group(context.Background(), "dc1", nil)
 	if err != nil {
