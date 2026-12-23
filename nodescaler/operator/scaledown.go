@@ -27,7 +27,8 @@ import (
 //     a settle time, and never drained). A node with the meta
 //     norca.scale.protect = "true" is never chosen, and least_busy does not
 //     choose a node one of whose allocations could not be placed again
-//     (distinct_hosts with no other node free for it);
+//     (distinct_hosts with no other node free for it). When the autoscaler
+//     named the nodes that may go, the choice is among these (scaledown_list.go);
 //   - when no node may go, the condition ScaleDownBlocked is set with a
 //     retryAfter time that doubles with each veto (10 minutes to 6 hours); the
 //     autoscaler sets the scale back and does not lower it before that time;
@@ -240,7 +241,8 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 		return res
 	}
 
-	inst, node, why := r.chooseNode(ctx, spec, o)
+	ids, isListed := nodesToChoose(status, want, now)
+	inst, node, why := r.chooseNode(ctx, spec, o, ids, isListed && spec.selector() != selectorEmpty)
 	if inst == nil {
 		res.veto.block(now, "NoCandidate", why)
 		r.event(ctx, obj, api.ObjectEventTypeWarning, CondScaleDownBlocked, res.veto.condition(now).Message)
@@ -288,8 +290,9 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 	return res
 }
 
-// chooseNode picks the node that goes, or says why none may.
-func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observed) (*provider.Instance, Node, string) {
+// chooseNode picks the node that goes, or says why none may. With isListed only the
+// nodes with the IDs may.
+func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observed, ids []string, isListed bool) (*provider.Instance, Node, string) {
 	type candidate struct {
 		inst   provider.Instance
 		node   Node
@@ -297,9 +300,14 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 	}
 	var cands []candidate
 	var reasons []string
+	others := 0
 	for _, inst := range o.instances {
 		node, ok := o.nodeOf[instanceKey(inst)]
 		if !isLive(inst) || !ok || !node.Ready {
+			continue
+		}
+		if isListed && !slices.Contains(ids, node.ID) {
+			others++
 			continue
 		}
 		d, err := r.Nodes.Detail(ctx, node.ID)
@@ -323,6 +331,9 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 		cands = append(cands, candidate{inst, node, len(d.Allocs)})
 	}
 	if len(cands) == 0 {
+		if others > 0 {
+			reasons = append(reasons, fmt.Sprintf("%d nodes: the autoscaler did not find another place for their work", others))
+		}
 		if len(reasons) == 0 {
 			reasons = append(reasons, "no ready node of the group")
 		}

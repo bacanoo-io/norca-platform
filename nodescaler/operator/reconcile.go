@@ -550,6 +550,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 		setCondition(status, repairCond, now)
 		setCondition(status, joinCondition(js, spec.maxFailures()), now)
 		status["observedGeneration"] = obj.Generation
+		status[supportsKey] = supported()
 		setCondition(status, condition{Type: CondProviderAvailable, Status: "True", Reason: "Available"}, now)
 		setCondition(status, provisioned, now)
 	})
