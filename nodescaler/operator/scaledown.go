@@ -295,13 +295,15 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 			res.requeue = leaveCheck
 			break
 		}
-		m.Phase = phaseLeaving
-		if m.Started, err = r.drain(ctx, obj, node.ID, spec, &m.mark, &m.Before, m.put); err != nil {
+		// Known before the drain: its start can fail after the servers did it.
+		m.Phase, res.removal = phaseLeaving, m
+		started, err := r.drain(ctx, obj, node.ID, spec, &m.mark, &m.Before, m.put)
+		if err != nil {
 			r.downFailed(ctx, obj, "starting a drain failed", node.ID, err)
 			res.requeue = r.cfg.RetryAfter
 			return res
 		}
-		m.Phase = phaseDraining
+		m.Phase, m.Started = phaseDraining, started
 		r.event(ctx, obj, api.ObjectEventTypeNormal, "ScaleDown",
 			fmt.Sprintf("node %s of instance %s is drained (deadline %s), for a scale of %d", node.Name, inst.ID, spec.drainDeadline(), want))
 		res.requeue = r.cfg.JoinCheck

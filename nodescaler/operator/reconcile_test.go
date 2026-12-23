@@ -32,6 +32,7 @@ type fakeNodes struct {
 	details    map[string]*NodeDetail
 	drains     []string
 	onDrain    func() // called after each start of a drain
+	drainErr   error  // the answer of a drain that starts all the same
 	canceled   []string
 	stopped    []string // drains stopped, the node left ineligible
 	purged     []string
@@ -223,7 +224,7 @@ func (f *fakeNodes) Drain(_ context.Context, id string, _ time.Duration) error {
 	if f.onDrain != nil {
 		f.onDrain()
 	}
-	return nil
+	return f.drainErr
 }
 
 // finishDrain completes the drain of a node: its allocations are gone.

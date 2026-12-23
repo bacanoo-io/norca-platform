@@ -105,3 +105,35 @@ func TestDrain_IsNotStartedAgain(t *testing.T) {
 		}
 	})
 }
+
+// The drain starts, but its answer is lost: the operator knows the node all the same.
+func TestDrain_ItsAnswerIsLost(t *testing.T) {
+	for _, way := range drainWays {
+		t.Run(way.name, func(t *testing.T) {
+			e := way.setup(t)
+			e.nodes.drainErr = errors.New("no answer")
+			e.look()
+			e.nodes.drainErr = nil
+			first, n := e.nodes.drains[0], len(e.instances())
+			e.stopWork(first, allocs("web", 1)) // it has no place
+			for range 4 {
+				e.advance(10 * time.Second)
+				e.look()
+			}
+			if !slices.Equal(e.nodes.drains, []string{first}) || len(e.instances()) != n {
+				t.Fatalf("drains %v, %d instances of %d, status %v", e.nodes.drains, len(e.instances()), n, e.status())
+			}
+		})
+	}
+	t.Run("the scale is raised again", func(t *testing.T) {
+		e := drainWays[0].setup(t)
+		e.nodes.drainErr = errors.New("no answer")
+		e.look()
+		e.nodes.drainErr = nil
+		e.putGroup(3, nil)
+		e.reconcile()
+		if id := e.nodes.drains[0]; !e.eligible(id) || e.nodes.detail(id).Draining || len(e.instances()) != 3 {
+			t.Fatalf("detail %+v, %d instances", e.nodes.detail(id), len(e.instances()))
+		}
+	})
+}
