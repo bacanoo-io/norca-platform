@@ -470,6 +470,37 @@ func TestDeletion_AsksBeforeTheDrain(t *testing.T) {
 			t.Fatalf("drains %v", e.nodes.drains)
 		}
 	})
+	// The later node of the list got its yes, and the minute of the earlier one ends before
+	// the servers have the mark.
+	t.Run("the mark of a later node comes late", func(t *testing.T) {
+		e, first, second := setup(t)
+		e.nodes.lateMeta = true
+		e.edgeNode(first, time.Minute)
+		e.edgeNode(second, time.Minute)
+		e.nodes.places = map[string]int{"traefik": 0}
+		e.markDeleted()
+		e.reconcile()
+		doc := e.status()
+		held := doc["deletion"].(map[string]any)["notDrained"].(map[string]any)
+		held[first].(map[string]any)["asked"] = e.now.Add(10 * time.Second).UTC().Format(time.RFC3339)
+		held[second].(map[string]any)["asked"] = e.now.UTC().Format(time.RFC3339)
+		e.setStatus(doc)
+		e.nodes.places = map[string]int{"traefik": 1}
+		e.nodes.asked = nil
+		e.advance(placeWait)
+		for range 3 {
+			e.reconcile()
+			e.advance(10 * time.Second)
+		}
+		if !slices.Equal(e.nodes.asked, []string{second}) {
+			t.Fatalf("asked %v before the servers saw the mark", e.nodes.asked)
+		}
+		e.nodes.reportMeta()
+		e.reconcile()
+		if !slices.Equal(e.nodes.asked, []string{second, first}) || e.meta(first)[MetaLeaving] != "" || len(e.nodes.drains) != 0 {
+			t.Fatalf("asked %v, meta %v, drains %v", e.nodes.asked, e.meta(first), e.nodes.drains)
+		}
+	})
 	t.Run("a node that was drained and given back before", func(t *testing.T) {
 		e, stuck, _ := setup(t)
 		e.nodes.mu.Lock()

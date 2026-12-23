@@ -325,7 +325,9 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 
 // takeOut makes the nodes of a deleted group ineligible that the deletion has not
 // drained, before the servers are asked whether their work has another place: no node of
-// the group is one. It reports whether all are.
+// the group is one. It reports whether all are, and whether the servers know of each node
+// that leaves the load balancers: they count its work with the next question, whichever
+// of the two comes first in the list of the provider.
 func (r *Reconciler) takeOut(ctx context.Context, obj *api.CustomObject, o *observed, state deletionState) bool {
 	isAll := true
 	there := map[string]bool{}
@@ -348,6 +350,9 @@ func (r *Reconciler) takeOut(ctx context.Context, obj *api.CustomObject, o *obse
 		if held == nil {
 			held = &heldNode{Drained: d.DrainEnded}
 			state.Held[node.ID] = held
+		}
+		if !held.Leaving.IsZero() && d.Meta[MetaLeaving] != "true" {
+			isAll = false
 		}
 		if !d.Eligible {
 			continue
