@@ -22,8 +22,9 @@ import (
 //
 //   - drain (the default): the node of every instance is drained with the
 //     drain_deadline of the scale down, and the instance is deleted once its
-//     drain is complete; an instance whose node has not joined (or is down) is
-//     deleted at once;
+//     drain is complete and left no work on the node: work without another
+//     place holds the instance; an instance whose node has not joined (or is
+//     down) is deleted at once;
 //   - terminate: every instance is deleted at once, its allocations are
 //     rescheduled when its node goes down;
 //   - orphan: the instances stay, with the labels of the group, and only the
@@ -255,7 +256,8 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 }
 
 // drainForDeletion drains the node of an instance of a deleted group, and
-// reports whether the drain is complete.
+// reports whether the drain is complete and left no work on the node, or what is
+// waited for.
 func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject, spec *groupSpec, node Node) (bool, string) {
 	d, err := r.Nodes.Detail(ctx, node.ID)
 	if errors.Is(err, ErrNodeNotFound) {
@@ -268,7 +270,12 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 	switch {
 	case d.Draining:
 		return false, fmt.Sprintf("the drain of node %s", node.Name)
-	case d.LastDrain == string(api.DrainStatusComplete) && !d.Eligible:
+	case isComplete(d) && !d.Eligible && len(d.Allocs) > 0:
+		// The drain ended at its deadline, and the scheduler has no other place
+		// for the rest (rollout_left.go). It moves the work when one comes up,
+		// so the drain is not started again.
+		return false, workLeft(node.Name, d.Allocs)
+	case isComplete(d) && !d.Eligible:
 		// Drained, and not made eligible again since.
 		return true, ""
 	}

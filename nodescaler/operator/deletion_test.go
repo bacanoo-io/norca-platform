@@ -159,6 +159,62 @@ func TestDeletion_BlockedThenTerminate(t *testing.T) {
 	}
 }
 
+// A drain that ended with work left on the node does not let the instance go: the
+// deletion waits for the work, or for a person.
+func TestDeletion_WorkLeftAfterTheDrain(t *testing.T) {
+	setup := func(t *testing.T) *env {
+		e, _ := deletionEnv(t, map[string]any{"deletion": map[string]any{"drain_timeout": "30m"}})
+		e.now = time.Unix(0, e.backend.GetObject(NodeGroupKind, "", "workers-dc1").DeletionTime)
+		e.advance(0)
+		e.reconcile() // the drain starts
+		e.advance(16 * time.Minute)
+		e.leaveWork("n1", allocs("web", 1))
+		e.reconcile()
+		waiting, _ := e.status()["deletion"].(map[string]any)["waiting"].([]any)
+		if len(e.instances()) != 1 || len(waiting) != 1 {
+			t.Fatalf("instances %v, waiting %v", e.instanceIDs(), waiting)
+		}
+		if why, _ := waiting[0].(string); !strings.Contains(why, "node-1") || !strings.Contains(why, "web-a") {
+			t.Fatalf("waiting: %v", waiting)
+		}
+		if c := conditionOf(e.status(), CondDeletionBlocked); c["status"] != "False" {
+			t.Fatalf("DeletionBlocked before drain_timeout: %+v", c)
+		}
+		// After drain_timeout it is blocked, and it goes on waiting without
+		// another drain.
+		for range 20 {
+			e.advance(time.Hour)
+			e.reconcile()
+		}
+		c := conditionOf(e.status(), CondDeletionBlocked)
+		if msg, _ := c["message"].(string); c["status"] != "True" || !strings.Contains(msg, "web-a") {
+			t.Fatalf("DeletionBlocked: %+v", c)
+		}
+		if len(e.instances()) != 1 || len(e.nodes.drains) != 1 || e.eventCount(CondDeletionBlocked) != 1 {
+			t.Fatalf("instances %v, drains %v, DeletionBlocked events %d", e.instanceIDs(), e.nodes.drains, e.eventCount(CondDeletionBlocked))
+		}
+		return e
+	}
+	t.Run("the work ends", func(t *testing.T) {
+		e := setup(t)
+		e.nodes.finishDrain("n1")
+		e.reconcile()
+		if len(e.instances()) != 0 {
+			t.Fatalf("instances %v", e.instanceIDs())
+		}
+	})
+	for _, policy := range []string{deletionTerminate, deletionOrphan} {
+		t.Run(policy, func(t *testing.T) {
+			e := setup(t)
+			e.putGroup(2, map[string]any{"deletion": map[string]any{"policy": policy}})
+			e.reconcile()
+			if n := len(e.instances()); (n == 0) != (policy == deletionTerminate) || e.gone() != (policy == deletionOrphan) {
+				t.Fatalf("%d instances, group gone %t", n, e.gone())
+			}
+		})
+	}
+}
+
 func TestDeletion_NodeStaysUp(t *testing.T) {
 	e, _ := deletionEnv(t, map[string]any{"deletion": map[string]any{"policy": "terminate"}})
 	e.reconcile()
