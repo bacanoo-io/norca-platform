@@ -90,17 +90,34 @@ func TestAPINodes_Unplaced(t *testing.T) {
 	add("scaled-down", job(1, false), alloc("g[1]", 6, "run", "running"))
 	add("no-group", &api.Job{})
 	add("stopped", job(2, true))
+	// The drain killed the work of a batch job. The servers place it again, or count it
+	// as done: then no evaluation of the group is left.
+	batch := func(id string, evals ...*api.Evaluation) {
+		j := job(2, false)
+		j.Type = new(api.JobTypeBatch)
+		add(id, j, alloc("g[1]", 6, "run", "complete"))
+		answers["/v1/job/"+id+"/evaluations"] = evals
+	}
+	failed := func(group string) map[string]*api.AllocationMetric {
+		return map[string]*api.AllocationMetric{group: {}}
+	}
+	ended := &api.Evaluation{Status: api.EvalStatusComplete, FailedTGAllocs: failed("g")}
+	batch("batch-blocked", ended, &api.Evaluation{Status: api.EvalStatusBlocked, FailedTGAllocs: failed("g")})
+	batch("batch-pending", &api.Evaluation{Status: api.EvalStatusPending})
+	batch("batch-done", ended)
+	batch("batch-other-group", &api.Evaluation{Status: api.EvalStatusBlocked, FailedTGAllocs: failed("h")})
 	n := serveAPI(t, answers)
 
 	var stopped []NodeAlloc
-	for _, id := range []string{"waits", "placed", "done", "scaled-down", "no-group", "stopped", "gone"} {
+	for _, id := range []string{"waits", "batch-blocked", "batch-pending", "batch-done", "batch-other-group",
+		"placed", "done", "scaled-down", "no-group", "stopped", "gone"} {
 		stopped = append(stopped, NodeAlloc{ID: id, Namespace: "default", JobID: id, Group: "g", Name: "g[0]", CreateIndex: 5})
 	}
 	got, err := n.Unplaced(t.Context(), stopped)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(got, stopped[:1]) {
+	if !slices.Equal(got, stopped[:3]) {
 		t.Fatalf("unplaced: %+v", got)
 	}
 }

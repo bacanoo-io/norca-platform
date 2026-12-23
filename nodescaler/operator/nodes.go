@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"sync"
 	"time"
 
@@ -421,7 +422,9 @@ func (n *APINodes) Replaceable(ctx context.Context, alloc NodeAlloc, nodeID stri
 
 // Unplaced implements NodeLister. An allocation is replaced by a newer one of
 // its name, also when that has ended, and it is not needed any more when its job
-// or group is gone or stopped, or runs its count without it.
+// or group is gone or stopped, or runs its count without it. A batch job does not run
+// its count for ever: what the drain ended counts as done or is placed again, and only
+// in the second case an evaluation of its group is left.
 func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAlloc, error) {
 	type jobKey struct{ namespace, id string }
 	byJob := map[jobKey][]NodeAlloc{}
@@ -456,6 +459,14 @@ func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAll
 		if err != nil {
 			return nil, err
 		}
+		isWaiting := func(string) bool { return true }
+		if job.Type != nil && *job.Type == api.JobTypeBatch {
+			evals, _, err := n.Client.Jobs().Evaluations(k.id, q)
+			if err != nil {
+				return nil, err
+			}
+			isWaiting = func(group string) bool { return isToPlace(evals, group) }
+		}
 		newest, working := map[string]uint64{}, map[string]int{}
 		for _, a := range allocs {
 			newest[a.Name] = max(newest[a.Name], a.CreateIndex)
@@ -464,12 +475,20 @@ func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAll
 			}
 		}
 		for _, a := range byJob[k] {
-			if newest[a.Name] <= a.CreateIndex && working[a.Group] < counts[a.Group] {
+			if newest[a.Name] <= a.CreateIndex && working[a.Group] < counts[a.Group] && isWaiting(a.Group) {
 				unplaced = append(unplaced, a)
 			}
 		}
 	}
 	return unplaced, nil
+}
+
+// isToPlace reports whether the servers still want to place work of the group: with an
+// evaluation to come, or one that waits because the group found no node.
+func isToPlace(evals []*api.Evaluation, group string) bool {
+	return slices.ContainsFunc(evals, func(e *api.Evaluation) bool {
+		return e.Status == api.EvalStatusPending || e.Status == api.EvalStatusBlocked && e.FailedTGAllocs[group] != nil
+	})
 }
 
 // hasDistinctHosts reports whether the constraints ask for distinct hosts.
