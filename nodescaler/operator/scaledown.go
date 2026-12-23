@@ -186,7 +186,7 @@ type downResult struct {
 
 // scaleDown removes instances above the scale, one at a time.
 func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, client *provider.Client, group string,
-	spec *groupSpec, o *observed, status map[string]any, rolling bool, now time.Time) downResult {
+	spec *groupSpec, o *observed, status map[string]any, ro *rollout, now time.Time) downResult {
 
 	res := downResult{removal: readRemoval(status), veto: readVeto(status)}
 	want := spec.replicas()
@@ -196,7 +196,7 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 		r.continueRemoval(ctx, obj, client, group, spec, o, &res, want, live, now)
 		return res
 	}
-	if live <= want || rolling {
+	if live <= want || len(ro.Replacing) > 0 {
 		// No removal starts while nodes are replaced: the scale counts
 		// neither the old nodes nor the new ones that join.
 		return res
@@ -242,7 +242,7 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 	}
 
 	ids, isListed := nodesToChoose(status, want, now)
-	inst, node, why := r.chooseNode(ctx, spec, o, ids, isListed && spec.selector() != selectorEmpty)
+	inst, node, why := r.chooseNode(ctx, spec, o, ro, ids, isListed && spec.selector() != selectorEmpty)
 	if inst == nil {
 		res.veto.block(now, "NoCandidate", why)
 		r.event(ctx, obj, api.ObjectEventTypeWarning, CondScaleDownBlocked, res.veto.condition(now).Message)
@@ -291,8 +291,8 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 }
 
 // chooseNode picks the node that goes, or says why none may. With isListed only the
-// nodes with the IDs may.
-func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observed, ids []string, isListed bool) (*provider.Instance, Node, string) {
+// nodes with the IDs may. A node whose replacement left work on it (ro) may not.
+func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observed, ro *rollout, ids []string, isListed bool) (*provider.Instance, Node, string) {
 	type candidate struct {
 		inst   provider.Instance
 		node   Node
@@ -317,6 +317,10 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 		}
 		if d.Meta[MetaProtect] == "true" {
 			reasons = append(reasons, node.Name+": protected ("+MetaProtect+")")
+			continue
+		}
+		if left := ro.left(inst.ID); left != nil {
+			reasons = append(reasons, workLeft(node.Name, left.Allocs))
 			continue
 		}
 		if spec.selector() == selectorEmpty {
@@ -476,13 +480,12 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			r.downFailed(ctx, obj, "reading a node failed", m.Node, err)
 			return
 		}
-		isComplete := !d.Draining && d.LastDrain == string(api.DrainStatusComplete)
 		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
-		case isComplete && len(d.Allocs) == 0:
+		case isComplete(d) && len(d.Allocs) == 0:
 			m.Phase, m.Started = phaseDeleting, now
 			r.deleteInstance(ctx, obj, client, group, o, m, now)
-		case isComplete && !isOverdue:
+		case isComplete(d) && !isOverdue:
 			// The drain ended at its deadline: the scheduler still looks for a
 			// place for the rest.
 		case !d.Draining || isOverdue:
@@ -495,14 +498,13 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			r.backToTraffic(ctx, m.Node)
 			why := fmt.Sprintf("the drain of node %s did not finish in %s", m.Node, spec.drainDeadline()+drainGrace)
 			switch {
-			case isComplete:
-				why = fmt.Sprintf("after the drain of node %s %d allocations still run on it, they have no other place (%s of job %s)",
-					m.Node, len(d.Allocs), d.Allocs[0].ID, d.Allocs[0].JobID)
+			case isComplete(d):
+				why = workLeft(m.Node, d.Allocs)
 			case !d.Draining:
 				why = fmt.Sprintf("the drain of node %s was stopped (%s)", m.Node, d.LastDrain)
 			}
-			res.veto.block(now, "DrainStuck", why+givenBack(m.Held))
-			r.event(ctx, obj, api.ObjectEventTypeWarning, "DrainStuck", res.veto.condition(now).Message)
+			res.veto.block(now, reasonDrainStuck, why+givenBack(m.Held))
+			r.event(ctx, obj, api.ObjectEventTypeWarning, reasonDrainStuck, res.veto.condition(now).Message)
 			res.removal = nil
 		}
 	}

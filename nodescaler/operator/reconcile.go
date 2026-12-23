@@ -373,7 +373,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	roll := r.roll(ctx, obj, client, group, spec, o, prevStatus, failing, now)
 
 	// Remove the instances above the scale, one at a time.
-	down := r.scaleDown(ctx, obj, client, group, spec, o, prevStatus, len(roll.state.Replacing) > 0, now)
+	down := r.scaleDown(ctx, obj, client, group, spec, o, prevStatus, roll.state, now)
 
 	// Ask for the instances that are missing.
 	want := spec.replicas()

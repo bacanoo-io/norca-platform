@@ -4,6 +4,7 @@
 package operator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -61,6 +62,12 @@ import (
 // backed off rollout whose nodes are close to their hard limit raises
 // RollBlocked.
 //
+// A drain that ended with work left on the node, or that hangs, gives the node
+// back in the same way (DrainStuck). A node whose work has no other place is
+// remembered (rollout_left.go): it raises RollBlocked, and when the new node was
+// no place either, it is tried again without one. At its hard limit a node goes
+// with the work that is left, which the event WorkStopped names.
+//
 // A week before its hard limit (an eighth of its life for a short one) a node
 // not being replaced raises a Rolling event, once. RollBehind is raised early
 // when the queue cannot be done in time: the nodes with a hard limit, in the
@@ -76,7 +83,8 @@ const (
 	// CondRolling is True while nodes of the group are replaced.
 	CondRolling = "Rolling"
 	// CondRollBlocked is True while a backed off rollout has a node close to
-	// its hard age limit.
+	// its hard age limit, and while the work of a node to replace has no other
+	// place.
 	CondRollBlocked = "RollBlocked"
 	// CondRollBehind is True when the outdated nodes would not all be
 	// replaced before their hard age limits.
@@ -161,6 +169,8 @@ type rollout struct {
 	Took time.Duration
 	// Behind is RollBehind, nil when the nodes were not looked at.
 	Behind *condition
+	// Left are the nodes whose last drain left work on them.
+	Left []leftNode
 }
 
 func readRollout(status map[string]any) *rollout {
@@ -179,6 +189,7 @@ func readRollout(status map[string]any) *rollout {
 	}
 	ro.Outdated = append(ro.Outdated, asList(d["outdated"])...)
 	ro.Warned = asList(d["warned"])
+	ro.Left = readLeft(d)
 	if s, ok := d["took"].(string); ok {
 		ro.Took, _ = time.ParseDuration(s)
 	}
@@ -197,7 +208,8 @@ func asList(v any) []string {
 }
 
 func (ro *rollout) doc() map[string]any {
-	if len(ro.Replacing) == 0 && ro.Backoff.Vetoes == 0 && len(ro.Outdated) == 0 && len(ro.Warned) == 0 && ro.Took == 0 {
+	if len(ro.Replacing) == 0 && ro.Backoff.Vetoes == 0 && len(ro.Outdated) == 0 && len(ro.Warned) == 0 && ro.Took == 0 &&
+		len(ro.Left) == 0 {
 		return nil
 	}
 	replacing := make([]any, 0, len(ro.Replacing))
@@ -221,6 +233,9 @@ func (ro *rollout) doc() map[string]any {
 	}
 	if ro.Took > 0 {
 		d["took"] = ro.Took.Round(time.Second).String()
+	}
+	if len(ro.Left) > 0 {
+		d["workLeft"] = leftDocs(ro.Left)
 	}
 	return d
 }
@@ -271,7 +286,20 @@ func (ro *rollout) conditions(spec *groupSpec, now time.Time) (condition, condit
 		rolling.Reason, rolling.Message = "Waiting", "outdated: "+strings.Join(ro.Outdated, ", ")
 	}
 	blocked := condition{Type: CondRollBlocked, Status: "False", Reason: "None"}
-	if ro.Backoff.Vetoes > 0 && now.Before(ro.Backoff.RetryAfter) && !ro.Warn.IsZero() && !now.Before(ro.Warn) {
+	backedOff := ro.Backoff.Vetoes > 0 && now.Before(ro.Backoff.RetryAfter)
+	isNear := !ro.Warn.IsZero() && !now.Before(ro.Warn)
+	switch {
+	case len(ro.Left) > 0:
+		// It may not end by itself: a person has to look, the hard limit
+		// close or not.
+		blocked = condition{Type: CondRollBlocked, Status: "True", Reason: reasonDrainStuck, Message: leftMessage(ro.Left)}
+		if isNear {
+			blocked.Message += "; a node reaches its hard age limit at " + ro.Due.UTC().Format(time.RFC3339)
+		}
+		if backedOff {
+			blocked.RetryAfter = ro.Backoff.RetryAfter.UTC().Format(time.RFC3339)
+		}
+	case backedOff && isNear:
 		blocked = condition{Type: CondRollBlocked, Status: "True", Reason: ro.Backoff.Reason,
 			Message:    fmt.Sprintf("%s; a node reaches its hard age limit at %s", ro.Backoff.Message, ro.Due.UTC().Format(time.RFC3339)),
 			RetryAfter: ro.Backoff.RetryAfter.UTC().Format(time.RFC3339)}
@@ -311,6 +339,7 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 	for _, m := range slices.Clone(ro.Replacing) {
 		r.continueReplacement(ctx, obj, client, group, spec, o, ro, m, now)
 	}
+	r.forgetLeft(ctx, spec, o, ro)
 	o.retiring = ro.retiring()
 	if len(ro.Replacing) > 0 {
 		res.requeue = r.cfg.JoinCheck
@@ -319,10 +348,23 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 	// New replacements: not while the group grows, shrinks or fails to join.
 	want := spec.replicas()
 	ready, joining, _, live := o.counts()
-	if failing || joining > 0 || ready < want || live > want || readRemoval(status) != nil {
+	if failing || joining > 0 || ready < want || readRemoval(status) != nil || (live > want && len(ro.Left) == 0) {
 		return res
 	}
 	outdated, ages := r.outdatedNodes(ctx, obj, spec, o, ro, now)
+	if live > want {
+		// The new node of a replacement that failed may still be there, and no
+		// node may be able to go. A node with work left goes at its hard limit
+		// all the same, and none is asked for in its place.
+		outdated = slices.DeleteFunc(outdated, func(c outdatedNode) bool {
+			return c.reason != reasonExpiry || ro.left(c.inst.ID) == nil
+		})
+		if len(outdated) == 0 {
+			return res
+		}
+	} else {
+		ro.keepLeft(outdated, o)
+	}
 	for _, c := range outdated {
 		ro.Outdated = append(ro.Outdated, c.node.Name)
 		if !c.expires.IsZero() && (ro.Due.IsZero() || c.expires.Before(ro.Due)) {
@@ -363,7 +405,11 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 		if !atLimit && (spec.paused() || (backedOff && !covered)) {
 			continue
 		}
-		surge := surging < spec.maxSurge() && !backedOff
+		// The last new node was no place for the work of this one: none is
+		// asked for until the node is empty.
+		left := ro.left(c.inst.ID)
+		isNoUse := left != nil && left.Surged
+		surge := surging < spec.maxSurge() && !backedOff && !isNoUse
 		if surge {
 			surging++
 		}
@@ -399,6 +445,8 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 		case !surge && backedOff && !atLimit:
 			how = fmt.Sprintf("it is removed first: new nodes are backed off (%s), and the headroom of %d nodes covers it",
 				ro.Backoff.Reason, spec.headroomNodes())
+		case isNoUse && !atLimit:
+			how = "it is drained first: the last new node was no place for its work"
 		case !surge:
 			how = "it is removed first"
 		}
@@ -422,8 +470,8 @@ type nodeAge struct {
 }
 
 // outdatedNodes lists the ready nodes of the group to replace, those at their
-// hard limit first, then the oldest, and the age limits of the nodes that
-// have a hard one.
+// hard limit first, then the oldest, those whose last drain left work on them
+// at the end, and the age limits of the nodes that have a hard one.
 func (r *Reconciler) outdatedNodes(ctx context.Context, obj *api.CustomObject, spec *groupSpec, o *observed,
 	ro *rollout, now time.Time) ([]outdatedNode, []nodeAge) {
 
@@ -464,14 +512,19 @@ func (r *Reconciler) outdatedNodes(ctx context.Context, obj *api.CustomObject, s
 			ages = append(ages, nodeAge{name: node.Name, created: c.created, soft: soft, hard: c.expires})
 		}
 	}
-	slices.SortStableFunc(out, func(a, b outdatedNode) int {
-		if (a.reason == reasonExpiry) != (b.reason == reasonExpiry) {
-			if a.reason == reasonExpiry {
-				return -1
-			}
+	// A node whose last drain left work on it comes last: it would take the
+	// turn of the others at each try.
+	rank := func(c outdatedNode) int {
+		switch {
+		case c.reason == reasonExpiry:
+			return 0
+		case ro.left(c.inst.ID) == nil:
 			return 1
 		}
-		return a.created.Compare(b.created)
+		return 2
+	}
+	slices.SortStableFunc(out, func(a, b outdatedNode) int {
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), a.created.Compare(b.created))
 	})
 	return out, ages
 }
@@ -653,25 +706,41 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 
 	case phaseDraining:
 		d, err := r.Nodes.Detail(ctx, m.Node)
+		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
 		case errors.Is(err, ErrNodeNotFound):
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case err != nil:
 			r.rollFailed(ctx, obj, "reading a node failed", m.Node, err)
-		case !d.Draining && d.LastDrain == string(api.DrainStatusComplete):
+		case isComplete(d) && len(d.Allocs) == 0:
 			r.deleteOld(ctx, obj, client, group, o, m, now)
-		case !d.Draining || now.Sub(m.Started) > spec.drainDeadline()+drainGrace:
+		case isComplete(d) && !isOverdue:
+			// The drain ended at its deadline: the scheduler still looks for a
+			// place for the rest.
+		case isOverdue && !m.Expires.IsZero() && !now.Before(m.Expires):
+			// The end of its certificate would take the node anyway.
+			r.deleteOld(ctx, obj, client, group, o, m, now)
+			if m.Phase == phaseDeleted && len(d.Allocs) > 0 {
+				r.event(ctx, obj, api.ObjectEventTypeWarning, "WorkStopped",
+					fmt.Sprintf("node %s went at its hard age limit with %d allocations its drain did not move: %s",
+						m.NodeName, len(d.Allocs), allocNames(d.Allocs)))
+			}
+		case !d.Draining || isOverdue:
 			if err := r.giveBack(ctx, m.Node, m.Held, d.Draining); err != nil {
 				r.rollFailed(ctx, obj, "stopping a drain failed", m.Node, err)
 				return
 			}
 			r.backToTraffic(ctx, m.Node)
 			why := fmt.Sprintf("the drain of node %s did not finish in %s", m.NodeName, spec.drainDeadline()+drainGrace)
-			if !d.Draining {
+			switch {
+			case isComplete(d):
+				why = workLeft(m.NodeName, d.Allocs)
+				ro.setLeft(spec, m, d.Allocs)
+			case !d.Draining:
 				why = fmt.Sprintf("the drain of node %s was stopped (%s)", m.NodeName, d.LastDrain)
 			}
-			ro.Backoff.block(now, "DrainStuck", why+givenBack(m.Held))
-			r.event(ctx, obj, api.ObjectEventTypeWarning, "DrainStuck", ro.Backoff.Message)
+			ro.Backoff.block(now, reasonDrainStuck, why+givenBack(m.Held))
+			r.event(ctx, obj, api.ObjectEventTypeWarning, reasonDrainStuck, ro.Backoff.Message)
 			ro.drop(m)
 		}
 
