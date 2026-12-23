@@ -39,6 +39,9 @@ type fakeNodes struct {
 	irreplaceable map[string]bool
 	// unplaced names the jobs whose stopped allocations wait for a place.
 	unplaced map[string]bool
+	// before is what is kept of each node before its drain. A job that it names lost no
+	// work when the operator gives it back.
+	before []GroupBefore
 	// services are the services of the allocations, by allocation ID.
 	services map[string]allocServices
 
@@ -268,16 +271,22 @@ func (f *fakeNodes) Replaceable(_ context.Context, a NodeAlloc, _ string) (bool,
 	return true, "", nil
 }
 
-func (f *fakeNodes) Unplaced(_ context.Context, stopped []NodeAlloc) ([]NodeAlloc, error) {
+func (f *fakeNodes) Unplaced(_ context.Context, stopped []NodeAlloc, before []GroupBefore) ([]NodeAlloc, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []NodeAlloc
 	for _, a := range stopped {
-		if f.unplaced[a.JobID] {
+		if f.unplaced[a.JobID] && findBefore(before, a) == nil {
 			out = append(out, a)
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeNodes) Before(context.Context, []NodeAlloc) ([]GroupBefore, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.before, nil
 }
 
 // setDetail sets what a node reports.

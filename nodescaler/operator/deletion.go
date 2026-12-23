@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -72,6 +73,8 @@ type deletionState struct {
 	Waiting []string
 	Left    map[string][]NodeAlloc // by node ID
 	Held    map[string]*heldNode   // by node ID
+	// Before is what was kept of the work before the drains (drain_before.go), by node ID.
+	Before map[string][]GroupBefore
 }
 
 // heldNode is a node that the deletion took out of service and has not drained.
@@ -92,7 +95,8 @@ type heldNode struct {
 
 func readDeletion(status map[string]any) deletionState {
 	d, _ := status["deletion"].(map[string]any)
-	s := deletionState{Deleted: map[string]time.Time{}, Left: map[string][]NodeAlloc{}, Held: map[string]*heldNode{}}
+	s := deletionState{Deleted: map[string]time.Time{}, Left: map[string][]NodeAlloc{}, Held: map[string]*heldNode{},
+		Before: map[string][]GroupBefore{}}
 	s.Policy, _ = d["policy"].(string)
 	deleted, _ := d["deleted"].(map[string]any)
 	for name, at := range deleted {
@@ -103,6 +107,10 @@ func readDeletion(status map[string]any) deletionState {
 	left, _ := d["workLeft"].(map[string]any)
 	for id, allocs := range left {
 		s.Left[id] = readAllocs(allocs)
+	}
+	before, _ := d["before"].(map[string]any)
+	for id, groups := range before {
+		s.Before[id] = readBefore(groups)
 	}
 	held, _ := d["notDrained"].(map[string]any)
 	for id, raw := range held {
@@ -133,6 +141,13 @@ func (s deletionState) doc() map[string]any {
 			left[id] = allocDocs(allocs)
 		}
 		d["workLeft"] = left
+	}
+	if len(s.Before) > 0 {
+		before := map[string]any{}
+		for id, groups := range s.Before {
+			before[id] = beforeDocs(groups)
+		}
+		d["before"] = before
 	}
 	if len(s.Held) > 0 {
 		held := map[string]any{}
@@ -368,11 +383,9 @@ func (r *Reconciler) takeOut(ctx context.Context, obj *api.CustomObject, o *obse
 			isAll = false
 		}
 	}
-	for id := range state.Held {
-		if !there[id] {
-			delete(state.Held, id)
-		}
-	}
+	isGone := func(id string) bool { return !there[id] }
+	maps.DeleteFunc(state.Held, func(id string, _ *heldNode) bool { return isGone(id) })
+	maps.DeleteFunc(state.Before, func(id string, _ []GroupBefore) bool { return isGone(id) })
 	return isAll
 }
 
@@ -414,13 +427,14 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 				stopped = append(stopped, a)
 			}
 		}
-		waiting, err := r.Nodes.Unplaced(ctx, stopped)
+		waiting, err := r.Nodes.Unplaced(ctx, stopped, state.Before[node.ID])
 		if err != nil {
 			r.deletionFailed(ctx, obj, "reading the work of a node failed", node.ID, err)
 			return false, fmt.Sprintf("node %s: %v", node.Name, err)
 		}
 		if len(waiting) == 0 {
 			delete(state.Left, node.ID)
+			delete(state.Before, node.ID)
 			return true, ""
 		}
 		state.Left[node.ID] = waiting
@@ -448,9 +462,14 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 		}
 		return false, why
 	}
-	if err := r.Nodes.Drain(ctx, node.ID, spec.drainDeadline()); err != nil {
+	before, err := r.drain(ctx, node.ID, spec)
+	if err != nil {
 		r.deletionFailed(ctx, obj, "starting a drain failed", node.ID, err)
 		return false, fmt.Sprintf("node %s: %v", node.Name, err)
+	}
+	delete(state.Before, node.ID)
+	if len(before) > 0 && len(state.Before) < maxNodesBefore {
+		state.Before[node.ID] = before
 	}
 	r.event(ctx, obj, api.ObjectEventTypeNormal, "DrainStarted",
 		fmt.Sprintf("node %s of the deleted node group is drained (deadline %s)", node.Name, spec.drainDeadline()))

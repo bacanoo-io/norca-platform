@@ -70,6 +70,7 @@ type leftNode struct {
 	Surged   bool   // the new node was there, and was no place for the work
 	Stopped  bool   // the drain stopped the work
 	Allocs   []NodeAlloc
+	Before   []GroupBefore // of the work, before the drain that stopped it
 	// Asked is when the servers said that the work has no other place, zero when
 	// they did not; Hidden is the number of allocations they did not name, Why
 	// their reasons.
@@ -80,7 +81,7 @@ type leftNode struct {
 
 // hold is what the servers said.
 func (n *leftNode) hold(plan *DrainPlan, now time.Time) {
-	n.Allocs, n.Hidden, n.Why, n.Asked, n.Stopped = plan.allocs(), plan.Hidden, plan.why(), now, false
+	n.Allocs, n.Hidden, n.Why, n.Asked, n.Stopped, n.Before = plan.allocs(), plan.Hidden, plan.why(), now, false, nil
 }
 
 func (n *leftNode) message() string {
@@ -103,6 +104,9 @@ func leftDocs(left []leftNode) []any {
 		if !n.Asked.IsZero() {
 			d["asked"], d["hidden"], d["why"] = n.Asked.UTC().Format(time.RFC3339), n.Hidden, n.Why
 		}
+		if len(n.Before) > 0 {
+			d["before"] = beforeDocs(n.Before)
+		}
 		docs = append(docs, d)
 	}
 	return docs
@@ -115,7 +119,7 @@ func readLeft(rollout map[string]any) []leftNode {
 	for _, item := range list {
 		d, _ := item.(map[string]any)
 		n := leftNode{Instance: str(d, "instance"), Node: str(d, "node"), NodeName: str(d, "nodeName"),
-			Template: str(d, "template"), Allocs: readAllocs(d["allocs"]), Why: str(d, "why")}
+			Template: str(d, "template"), Allocs: readAllocs(d["allocs"]), Before: readBefore(d["before"]), Why: str(d, "why")}
 		n.Asked, _ = time.Parse(time.RFC3339, str(d, "asked"))
 		hidden, _ := d["hidden"].(float64)
 		n.Hidden = int(hidden)
@@ -133,8 +137,8 @@ func allocDocs(allocs []NodeAlloc) []any {
 	for _, a := range allocs {
 		d := map[string]any{"id": a.ID, "namespace": a.Namespace, "job": a.JobID, "group": a.Group,
 			"name": a.Name, "createIndex": a.CreateIndex}
-		if !a.Drained.IsZero() {
-			d["drained"] = a.Drained.UTC().Format(time.RFC3339Nano)
+		if a.Quota != "" {
+			d["quota"] = a.Quota
 		}
 		docs = append(docs, d)
 	}
@@ -149,8 +153,7 @@ func readAllocs(v any) []NodeAlloc {
 		d, _ := item.(map[string]any)
 		index, _ := d["createIndex"].(float64) // exact up to 2^53
 		a := NodeAlloc{ID: str(d, "id"), Namespace: str(d, "namespace"), JobID: str(d, "job"), Group: str(d, "group"),
-			Name: str(d, "name"), CreateIndex: uint64(index)}
-		a.Drained, _ = time.Parse(time.RFC3339Nano, str(d, "drained"))
+			Name: str(d, "name"), CreateIndex: uint64(index), Quota: str(d, "quota")}
 		allocs = append(allocs, a)
 	}
 	return allocs
@@ -170,7 +173,7 @@ func (ro *rollout) left(instance string) *leftNode {
 // it remembers.
 func (ro *rollout) setLeft(spec *groupSpec, m *replacement, allocs []NodeAlloc, stopped bool) *leftNode {
 	n := leftNode{Instance: m.Instance, Node: m.Node, NodeName: m.NodeName, Template: templateOf(spec), Surged: m.Surge, Stopped: stopped,
-		Allocs: allocs}
+		Allocs: allocs, Before: m.Before}
 	if old := ro.left(m.Instance); old != nil {
 		n.Surged = n.Surged || old.Surged
 		*old = n
@@ -206,7 +209,7 @@ func (r *Reconciler) isOver(ctx context.Context, spec *groupSpec, o *observed, r
 		return false // looked at again
 	}
 	if n.Stopped {
-		waiting, err := r.Nodes.Unplaced(ctx, n.Allocs)
+		waiting, err := r.Nodes.Unplaced(ctx, n.Allocs, n.Before)
 		if err != nil || len(waiting) > 0 {
 			return false
 		}
@@ -276,9 +279,24 @@ func isComplete(d *NodeDetail) bool {
 // that run on.
 func workLeft(node string, allocs []NodeAlloc, stopped bool) string {
 	if stopped {
-		return fmt.Sprintf("the drain of node %s stopped %d allocations that have no other place (%s)", node, len(allocs), allocNames(allocs))
+		return fmt.Sprintf("the drain of node %s stopped %d allocations that have no other place (%s)%s", node, len(allocs), allocNames(allocs),
+			quotaHint(allocs))
 	}
 	return fmt.Sprintf("after the drain of node %s %d allocations still run on it (%s)", node, len(allocs), allocNames(allocs))
+}
+
+// quotaHint says what to do for work that waits for a quota: no node helps it.
+func quotaHint(allocs []NodeAlloc) string {
+	var quotas []string
+	for _, a := range allocs {
+		if a.Quota != "" && !slices.Contains(quotas, a.Quota) {
+			quotas = append(quotas, a.Quota)
+		}
+	}
+	if len(quotas) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", as the quota %s is full: raise it, or lower the count of work that it covers", strings.Join(quotas, ", "))
 }
 
 // allocNames names the first allocations.

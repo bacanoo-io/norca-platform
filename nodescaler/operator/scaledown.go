@@ -92,6 +92,8 @@ type removal struct {
 	// Held is a node that was out of service by hand (ineligible: drained
 	// or made ineligible) when the removal took it: given back, it stays so.
 	Held bool
+	// Before is what was kept of the work before the drain (drain_before.go).
+	Before []GroupBefore
 }
 
 func (m *removal) doc() map[string]any {
@@ -108,6 +110,9 @@ func (m *removal) doc() map[string]any {
 	if m.Held {
 		d["held"] = true
 	}
+	if len(m.Before) > 0 {
+		d["before"] = beforeDocs(m.Before)
+	}
 	return d
 }
 
@@ -121,6 +126,7 @@ func readRemoval(status map[string]any) *removal {
 	m.Started, _ = time.Parse(time.RFC3339, str("started"))
 	m.SettleUntil, _ = time.Parse(time.RFC3339Nano, str("settleUntil"))
 	m.Held, _ = d["held"].(bool)
+	m.Before = readBefore(d["before"])
 	if m.Instance == "" {
 		return nil
 	}
@@ -284,7 +290,7 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 			res.requeue = leaveCheck
 			break
 		}
-		if err := r.Nodes.Drain(ctx, node.ID, spec.drainDeadline()); err != nil {
+		if m.Before, err = r.drain(ctx, node.ID, spec); err != nil {
 			r.downFailed(ctx, obj, "starting a drain failed", node.ID, err)
 			res.requeue = r.cfg.RetryAfter
 			return res
@@ -482,11 +488,12 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			res.requeue = leaveCheck
 			return
 		}
-		if err := r.Nodes.Drain(ctx, m.Node, spec.drainDeadline()); err != nil {
+		before, err := r.drain(ctx, m.Node, spec)
+		if err != nil {
 			r.downFailed(ctx, obj, "starting a drain failed", m.Node, err)
 			return
 		}
-		m.Phase, m.Started = phaseDraining, now
+		m.Phase, m.Started, m.Before = phaseDraining, now, before
 		r.event(ctx, obj, api.ObjectEventTypeNormal, "ScaleDown",
 			fmt.Sprintf("node %s of instance %s is drained (deadline %s)", m.Name, m.Instance, spec.drainDeadline()))
 
@@ -526,7 +533,7 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 		}
 		var waiting []NodeAlloc // stopped, without another place
 		if isComplete(d) {
-			if waiting, err = r.Nodes.Unplaced(ctx, d.Stopped); err != nil {
+			if waiting, err = r.Nodes.Unplaced(ctx, d.Stopped, m.Before); err != nil {
 				r.downFailed(ctx, obj, "reading the work of a node failed", m.Node, err)
 				return
 			}

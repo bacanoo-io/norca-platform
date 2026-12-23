@@ -131,6 +131,8 @@ type replacement struct {
 	Asked time.Time
 	// Busy says that the servers refused the last question because they had others.
 	Busy bool
+	// Before is what was kept of the work before the drain (drain_before.go).
+	Before []GroupBefore
 }
 
 func (m *replacement) doc() map[string]any {
@@ -151,6 +153,9 @@ func (m *replacement) doc() map[string]any {
 	if m.Busy {
 		d["busy"] = true
 	}
+	if len(m.Before) > 0 {
+		d["before"] = beforeDocs(m.Before)
+	}
 	return d
 }
 
@@ -162,6 +167,7 @@ func readReplacement(d map[string]any) *replacement {
 	m.Drain, _ = d["drain"].(bool)
 	m.Held, _ = d["held"].(bool)
 	m.Busy, _ = d["busy"].(bool)
+	m.Before = readBefore(d["before"])
 	m.Since, _ = time.Parse(time.RFC3339, str("since"))
 	m.Started, _ = time.Parse(time.RFC3339, str("started"))
 	m.Expires, _ = time.Parse(time.RFC3339, str("expires"))
@@ -733,7 +739,7 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 		d, err := r.Nodes.Detail(ctx, m.Node)
 		var waiting []NodeAlloc // stopped, without a place on the new node or another
 		if err == nil && m.Surge && isComplete(d) {
-			waiting, err = r.Nodes.Unplaced(ctx, d.Stopped)
+			waiting, err = r.Nodes.Unplaced(ctx, d.Stopped, m.Before)
 		}
 		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
@@ -853,11 +859,12 @@ func (r *Reconciler) startDrain(ctx context.Context, obj *api.CustomObject, spec
 	if done, _ := r.leaveTraffic(ctx, obj, spec, m.Node, m.NodeName, m.Started, now); !done {
 		return
 	}
-	if err := r.Nodes.Drain(ctx, m.Node, spec.drainDeadline()); err != nil {
+	before, err := r.drain(ctx, m.Node, spec)
+	if err != nil {
 		r.rollFailed(ctx, obj, "starting a drain failed", m.Node, err)
 		return
 	}
-	m.Phase, m.Started = phaseDraining, now
+	m.Phase, m.Started, m.Before = phaseDraining, now, before
 	r.event(ctx, obj, api.ObjectEventTypeNormal, "Replacing",
 		fmt.Sprintf("node %s is drained (deadline %s)", m.NodeName, spec.drainDeadline()))
 }

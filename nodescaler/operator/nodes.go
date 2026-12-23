@@ -4,10 +4,10 @@
 package operator
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path"
 	"slices"
@@ -63,8 +63,11 @@ type NodeLister interface {
 	// node that holds none of its job (or group). The reason says why not.
 	Replaceable(ctx context.Context, alloc NodeAlloc, nodeID string) (bool, string, error)
 	// Unplaced returns those of the allocations a drain stopped that their job
-	// still needs and that no other allocation has replaced.
-	Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAlloc, error)
+	// still needs and that no other allocation has replaced. before is what was kept
+	// of the work before the drain.
+	Unplaced(ctx context.Context, stopped []NodeAlloc, before []GroupBefore) ([]NodeAlloc, error)
+	// Before returns what is kept of the work of a node before its drain.
+	Before(ctx context.Context, work []NodeAlloc) ([]GroupBefore, error)
 	// DrainPlan asks the servers which allocations of the node would have no
 	// other place after a drain. ErrNoDrainPlan when they do not know the question.
 	DrainPlan(ctx context.Context, nodeID string) (*DrainPlan, error)
@@ -174,8 +177,8 @@ type NodeAlloc struct {
 	// CreateIndex tells which of the two is newer.
 	Name        string
 	CreateIndex uint64
-	// Drained is when the drain that stopped it began, zero when it was not stopped.
-	Drained time.Time
+	// Quota is the full quota for which it waits after a drain, "" for another reason.
+	Quota string
 }
 
 // APINodes lists the nodes with the Norca API. The node list has no meta, so
@@ -278,7 +281,6 @@ func (n *APINodes) Detail(ctx context.Context, nodeID string) (*NodeDetail, erro
 			d.Allocs = append(d.Allocs, na)
 		case a.DesiredStatus == api.AllocDesiredStatusStop && a.DesiredTransition.ShouldMigrate() &&
 			a.NextAllocation == "" && !drainStarted.IsZero() && !time.Unix(0, a.ModifyTime).Before(drainStarted):
-			na.Drained = drainStarted
 			d.Stopped = append(d.Stopped, na)
 		}
 	}
@@ -443,11 +445,9 @@ func (n *APINodes) Replaceable(ctx context.Context, alloc NodeAlloc, nodeID stri
 // its name, also when that has ended, and it is not needed any more when its job
 // or group is gone or stopped, or runs its count without it. A batch job does not run
 // its count for ever: what the drain ended counts as done or is placed again, and only
-// in the second case an evaluation of its group is left.
-//
-// A group that ran less than its count before the drain, its quota is full say, may get
-// an allocation of another name on the room that got free. Then the drain lost nothing.
-func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAlloc, error) {
+// in the second case an evaluation of its group is left. A free name of the group may
+// have got the place (drain_before.go).
+func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc, before []GroupBefore) ([]NodeAlloc, error) {
 	type jobKey struct{ namespace, id string }
 	byJob := map[jobKey][]NodeAlloc{}
 	var keys []jobKey
@@ -471,113 +471,47 @@ func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAll
 		if job.Stop != nil && *job.Stop {
 			continue
 		}
-		counts := map[string]int{}
-		for _, tg := range job.TaskGroups {
-			if tg.Name != nil && tg.Count != nil {
-				counts[*tg.Name] = *tg.Count
-			}
-		}
 		allocs, _, err := n.Client.Jobs().Allocations(k.id, false, q)
 		if err != nil {
 			return nil, err
 		}
-		isWaiting := func(string) bool { return true }
-		if job.Type != nil && *job.Type == api.JobTypeBatch {
-			evals, _, err := n.Client.Jobs().Evaluations(k.id, q)
-			if err != nil {
-				return nil, err
-			}
-			isWaiting = func(group string) bool { return isToPlace(evals, group) }
-		}
-		newest, working := map[string]uint64{}, map[string]int{}
-		for _, a := range allocs {
-			newest[a.Name] = max(newest[a.Name], a.CreateIndex)
-			if isWorking(a.DesiredStatus, a.ClientStatus) {
-				working[a.TaskGroup]++
-			}
-		}
-		others := map[string]int{}
+		isBatch := job.Type != nil && *job.Type == api.JobTypeBatch
+		byGroup := map[string][]NodeAlloc{}
 		for _, a := range byJob[k] {
-			if newest[a.Name] > a.CreateIndex || working[a.Group] >= counts[a.Group] || !isWaiting(a.Group) {
+			byGroup[a.Group] = append(byGroup[a.Group], a)
+		}
+		var lost []NodeAlloc
+		for _, name := range slices.Sorted(maps.Keys(byGroup)) {
+			list := byGroup[name]
+			lost = append(lost, lostWork(list, findBefore(before, list[0]), countOf(job, name), isBatch, allocs)...)
+		}
+		if len(lost) == 0 {
+			continue
+		}
+		evals, _, err := n.Client.Jobs().Evaluations(k.id, q)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range lost {
+			if isBatch && !isToPlace(evals, a.Group) {
 				continue
 			}
-			if _, ok := others[a.Group]; !ok {
-				others[a.Group] = otherNames(allocs, byJob[k], a.Group)
-			}
-			if others[a.Group] > 0 {
-				others[a.Group]--
-				continue
-			}
+			a.Quota = fullQuota(evals, a.Group)
 			unplaced = append(unplaced, a)
 		}
 	}
 	return unplaced, nil
 }
 
-// descNotNeeded is what the servers say of an allocation that they stopped because the
-// count of its group went down, or its job was stopped.
-const descNotNeeded = "alloc not needed due to job update"
-
-// otherNames returns how many allocations of the group took the room of the stopped ones
-// under a name that nobody waited for when the drain began: it had no allocation yet, or
-// the job did not need the last ones any more. One that replaces work which failed, was
-// lost, or was stopped on another node does not count, however long before the drain that
-// was: the place was found beside the one for this work. One of another version of the job
-// does not count either: it may come from a higher count. Other work of the group that was
-// stopped since the drain began and has no successor comes first. When in doubt the number
-// is too low, which holds the node.
-func otherNames(allocs []*api.AllocationListStub, stopped []NodeAlloc, group string) int {
-	var began time.Time
-	own := map[string]bool{}
-	for _, a := range stopped {
-		if a.Group != group {
-			continue
-		}
-		if a.Drained.IsZero() {
-			return 0 // the status of an earlier version does not know
-		}
-		own[a.Name] = true
-		if a.Drained.After(began) {
-			began = a.Drained
+// fullQuota names the quota for which work of the group waits, "" when it waits for
+// something else.
+func fullQuota(evals []*api.Evaluation, group string) string {
+	for _, e := range evals {
+		if e.Status == api.EvalStatusBlocked && e.FailedTGAllocs[group] != nil && e.QuotaLimitReached != "" {
+			return e.QuotaLimitReached
 		}
 	}
-	version, isKnown := uint64(0), false
-	byName := map[string][]*api.AllocationListStub{}
-	for _, a := range allocs {
-		if a.TaskGroup != group {
-			continue
-		}
-		if own[a.Name] {
-			if slices.ContainsFunc(stopped, func(b NodeAlloc) bool { return b.ID == a.ID }) {
-				version, isKnown = max(version, a.JobVersion), true
-			}
-			continue
-		}
-		byName[a.Name] = append(byName[a.Name], a)
-	}
-	if !isKnown {
-		return 0
-	}
-	n := 0
-	for _, list := range byName {
-		slices.SortFunc(list, func(a, b *api.AllocationListStub) int { return cmp.Compare(a.CreateIndex, b.CreateIndex) })
-		ranBefore := false // work of the name ran or started when the drain began
-		isInUse := false   // the name had work then, or was to get it again
-		for _, a := range list {
-			if time.Unix(0, a.CreateTime).Before(began) {
-				ranBefore = ranBefore || isWorking(a.DesiredStatus, a.ClientStatus) || !time.Unix(0, a.ModifyTime).Before(began)
-				isInUse = isInUse || ranBefore || a.DesiredDescription != descNotNeeded
-			}
-		}
-		last := list[len(list)-1]
-		switch isNew := !time.Unix(0, last.CreateTime).Before(began); {
-		case !isInUse && isNew && last.JobVersion == version:
-			n++
-		case ranBefore && !isNew && last.DesiredStatus == api.AllocDesiredStatusStop:
-			n-- // it waits for a place as well
-		}
-	}
-	return max(n, 0)
+	return ""
 }
 
 // isToPlace reports whether the servers still want to place work of the group: with an
