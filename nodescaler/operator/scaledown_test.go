@@ -367,3 +367,42 @@ func TestScaleDown_NodeNotHeldIsGivenBack(t *testing.T) {
 		t.Fatalf("eligible %t, stopped %v", e.eligible(victim), e.nodes.stopped)
 	}
 }
+
+// The place that the work had may be gone when the node is drained. At the deadline the
+// drain ends, and an allocation that finds no other node runs on: its instance stays.
+func TestScaleDown_WorkLeftAfterTheDrain(t *testing.T) {
+	setup := func(t *testing.T) (*env, string) {
+		e, _ := grown(t, 2, nil)
+		e.putGroup(1, nil)
+		e.reconcile()
+		victim := e.nodes.drains[0]
+		e.nodes.finishDrain(victim)
+		e.nodes.setDetail(victim, NodeDetail{Ready: true, LastDrain: "complete", Allocs: allocs("web", 1)})
+		e.advance(15*time.Minute + time.Second)
+		e.reconcile()
+		if len(e.instances()) != 2 || removalOf(e.status())["phase"] != phaseDraining {
+			t.Fatalf("instances %d, removal %v", len(e.instances()), removalOf(e.status()))
+		}
+		return e, victim
+	}
+	t.Run("it finds a place", func(t *testing.T) {
+		e, victim := setup(t)
+		e.nodes.finishDrain(victim)
+		e.reconcile()
+		if len(e.instances()) != 1 {
+			t.Fatalf("instances %d", len(e.instances()))
+		}
+	})
+	t.Run("it finds none", func(t *testing.T) {
+		e, victim := setup(t)
+		e.advance(drainGrace)
+		e.reconcile()
+		if len(e.instances()) != 2 || removalOf(e.status()) != nil || !e.eligible(victim) {
+			t.Fatalf("instances %d, status %+v", len(e.instances()), e.status())
+		}
+		c := conditionOf(e.status(), CondScaleDownBlocked)
+		if msg, _ := c["message"].(string); c["reason"] != "DrainStuck" || !strings.Contains(msg, "web-a") {
+			t.Fatalf("ScaleDownBlocked: %+v", c)
+		}
+	})
+}

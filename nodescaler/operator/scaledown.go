@@ -35,7 +35,9 @@ import (
 //   - when the drain is complete (or the node still empty), the instance is
 //     deleted, and the node, once it is down, is purged; a drain that does not
 //     finish within its deadline and a grace time is stopped, the node made
-//     eligible again (DrainStuck), and the group backed off the same way;
+//     eligible again (DrainStuck), and the group backed off the same way. So is
+//     one that ended at its deadline with work still on the node: the scheduler
+//     stops an allocation only when it has another place for it;
 //   - a node that was out of service by hand when it was chosen (ineligible:
 //     drained or made ineligible by a person) is held: when the removal stops
 //     (the scale raised again, a stuck drain), only the operator's own drain
@@ -463,19 +465,29 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			r.downFailed(ctx, obj, "reading a node failed", m.Node, err)
 			return
 		}
+		isComplete := !d.Draining && d.LastDrain == string(api.DrainStatusComplete)
+		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
-		case !d.Draining && d.LastDrain == string(api.DrainStatusComplete):
+		case isComplete && len(d.Allocs) == 0:
 			m.Phase, m.Started = phaseDeleting, now
 			r.deleteInstance(ctx, obj, client, group, o, m, now)
-		case !d.Draining || now.Sub(m.Started) > spec.drainDeadline()+drainGrace:
-			// Canceled by someone else, or stuck: the node stays.
+		case isComplete && !isOverdue:
+			// The drain ended at its deadline: the scheduler still looks for a
+			// place for the rest.
+		case !d.Draining || isOverdue:
+			// Canceled by someone else, stuck, or with work that has no other
+			// place: the node stays.
 			if err := r.giveBack(ctx, m.Node, m.Held, d.Draining); err != nil {
 				r.downFailed(ctx, obj, "stopping a drain failed", m.Node, err)
 				return
 			}
 			r.backToTraffic(ctx, m.Node)
 			why := fmt.Sprintf("the drain of node %s did not finish in %s", m.Node, spec.drainDeadline()+drainGrace)
-			if !d.Draining {
+			switch {
+			case isComplete:
+				why = fmt.Sprintf("after the drain of node %s %d allocations still run on it, they have no other place (%s of job %s)",
+					m.Node, len(d.Allocs), d.Allocs[0].ID, d.Allocs[0].JobID)
+			case !d.Draining:
 				why = fmt.Sprintf("the drain of node %s was stopped (%s)", m.Node, d.LastDrain)
 			}
 			res.veto.block(now, "DrainStuck", why+givenBack(m.Held))
