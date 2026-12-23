@@ -13,8 +13,10 @@ import "time"
 //
 // The list is a hint of the moment, and the operator asks the servers again before it
 // drains a node of it (drain_plan.go). For another scale (a person lowered it further)
-// or when it is older than listAge (the operator was away), it does not count, and the
-// operator chooses as without one.
+// it does not count, and the operator chooses as without one. When it is older than
+// listAge (the operator was away, or the clocks are apart), every node may go whose work
+// has another place by the answer of the servers, and none without an answer: the
+// autoscaler makes a new list with its next try.
 
 const (
 	// listAge is how long the list of the autoscaler counts.
@@ -33,6 +35,7 @@ func supported() []any { return []any{scaleDownNodesKey} }
 type scaleDownList struct {
 	ids    []string // the nodes that may go, when the list counts
 	counts bool     // only these nodes may go
+	isOld  bool     // it is for the scale, but too old
 }
 
 // nodesToChoose reads the list of the autoscaler for the scale.
@@ -48,7 +51,7 @@ func nodesToChoose(status map[string]any, want int64, now time.Time) scaleDownLi
 	text, _ := list["time"].(string)
 	at, err := time.Parse(time.RFC3339, text)
 	if err != nil || now.Sub(at) > listAge {
-		return scaleDownList{}
+		return scaleDownList{isOld: true}
 	}
 	nodes, _ := list["nodes"].([]any)
 	ids := []string{}

@@ -258,6 +258,18 @@ func TestScaleDown_AsksForAFewNodes(t *testing.T) {
 	}
 }
 
+// Servers without the question: a list for the scale that is too old lets no node go.
+func TestScaleDown_OldListWithoutAnAnswer(t *testing.T) {
+	e, insts := grown(t, 2, nil)
+	e.letGo(1, e.now.Add(-11*time.Minute), "node-"+insts[1].Name)
+	e.putGroup(1, nil)
+	e.reconcile()
+	if len(e.nodes.drains) != 0 {
+		t.Fatalf("drains %v", e.nodes.drains)
+	}
+	e.blockedWith(CondScaleDownBlocked, "too old")
+}
+
 func TestDeletion_AsksBeforeTheDrain(t *testing.T) {
 	setup := func(t *testing.T) (*env, string, string) {
 		e, insts := grown(t, 2, nil)

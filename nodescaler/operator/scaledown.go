@@ -384,6 +384,10 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 			knowPlans = false
 		}
 		// Older servers: what the operator can see itself.
+		if list.isOld {
+			reasons = append(reasons, "the list of the autoscaler is too old, and the servers do not say whether the work of a node has another place")
+			break
+		}
 		if why := r.irreplaceable(ctx, c.allocs, c.node.ID); why != "" {
 			reasons = append(reasons, c.node.Name+": "+why)
 			continue
