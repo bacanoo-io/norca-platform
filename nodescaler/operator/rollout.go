@@ -795,6 +795,11 @@ func (r *Reconciler) emptyOld(ctx context.Context, obj *api.CustomObject, spec *
 		return
 	}
 	if m.Expires.IsZero() || now.Before(m.Expires) {
+		if slices.ContainsFunc(ro.Replacing, func(x *replacement) bool {
+			return x != m && x.Phase == phaseLeaving && r.isMarkLate(ctx, x.Node)
+		}) {
+			return // the servers would promise its places to this node too
+		}
 		plan, err := r.askDrainPlan(ctx, m.Node)
 		if m.Asked.IsZero() && (err != nil || !plan.isFree()) {
 			m.Asked = now

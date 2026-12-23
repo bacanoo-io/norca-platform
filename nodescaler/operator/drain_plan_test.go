@@ -202,6 +202,72 @@ func TestAskingFails(t *testing.T) {
 	}
 }
 
+// severalAtATime is a group of 3 nodes, two of which are replaced at the same time. Both
+// run web, and there is one place for it.
+func severalAtATime(t *testing.T, setup func(e *env, ids []string)) (*env, []string) {
+	t.Helper()
+	e := rollEnv(t, 3, map[string]any{"rolling": map[string]any{"max_unavailable": 2, "max_surge": 2}})
+	e.nodes.plans, e.nodes.places = true, map[string]int{"web": 1}
+	ids := e.nodeIDs()[:2]
+	for _, id := range ids {
+		e.setMeta(id, map[string]string{MetaReplace: "true"})
+		e.allocsOf(id, allocs("web", 1))
+	}
+	if setup != nil {
+		setup(e, ids)
+	}
+	e.reconcile()
+	if n := len(e.rollout().Replacing); n != 2 {
+		t.Fatalf("%d replacements", n)
+	}
+	e.joinAll(nil)
+	e.reconcile()
+	return e, ids
+}
+
+// Two nodes go at the same time, and there is one place: the first one is drained before
+// the servers are asked for the second, whose work runs on.
+func TestRollout_SeveralAtATime(t *testing.T) {
+	t.Run("drained at once", func(t *testing.T) {
+		e, ids := severalAtATime(t, nil)
+		if !slices.Equal(e.nodes.asked, ids) || !slices.Equal(e.nodes.drains, ids[:1]) {
+			t.Fatalf("asked %v, drains %v", e.nodes.asked, e.nodes.drains)
+		}
+		e.advance(placeWait)
+		e.reconcile()
+		e.blockedWith(CondRollBlocked, ids[1], "web-a")
+		if !e.eligible(ids[1]) || !slices.Equal(e.nodes.drains, ids[:1]) {
+			t.Fatalf("eligible %t, drains %v", e.eligible(ids[1]), e.nodes.drains)
+		}
+	})
+	t.Run("behind a load balancer", func(t *testing.T) {
+		// The servers see the mark of the first node some seconds later.
+		e, ids := severalAtATime(t, func(e *env, ids []string) {
+			e.nodes.lateMeta = true
+			for _, id := range ids {
+				e.edgeNode(id, time.Minute)
+			}
+			e.nodes.places = map[string]int{"traefik": 1}
+		})
+		for range 3 {
+			e.advance(leaveCheck)
+			e.reconcile()
+		}
+		if slices.Contains(e.nodes.asked, ids[1]) || len(e.nodes.drains) != 0 {
+			t.Fatalf("asked %v, drains %v", e.nodes.asked, e.nodes.drains)
+		}
+		e.nodes.reportMeta()
+		e.lbLeaving("default", "web", ids...)
+		for range 20 {
+			e.advance(leaveCheck)
+			e.reconcile()
+		}
+		if !slices.Equal(e.nodes.drains, ids[:1]) || !e.eligible(ids[1]) || e.meta(ids[1])[MetaLeaving] != "" {
+			t.Fatalf("drains %v, eligible %t, meta %v", e.nodes.drains, e.eligible(ids[1]), e.meta(ids[1]))
+		}
+	})
+}
+
 // A person lowers the replicas and no node may go: the work runs on at every try.
 func TestScaleDown_AsksBeforeTheDrain(t *testing.T) {
 	e, insts := grown(t, 3, nil)
@@ -316,6 +382,49 @@ func TestDeletion_AsksBeforeTheDrain(t *testing.T) {
 			t.Fatalf("%d instances", n)
 		}
 	})
+	t.Run("one place for two nodes behind a load balancer", func(t *testing.T) {
+		e, first, second := setup(t)
+		e.nodes.lateMeta = true
+		e.edgeNode(first, time.Minute)
+		e.edgeNode(second, time.Minute)
+		e.nodes.places = map[string]int{"traefik": 1}
+		e.markDeleted()
+		for range 3 {
+			e.reconcile()
+			e.advance(leaveCheck)
+		}
+		if slices.Contains(e.nodes.asked, second) {
+			t.Fatalf("asked %v before the servers saw the mark", e.nodes.asked)
+		}
+		e.nodes.reportMeta()
+		for range 3 {
+			e.reconcile()
+			e.advance(leaveCheck)
+		}
+		// One question for each: the first one leaves on its answer.
+		if n := len(e.nodes.asked); n != 2 || len(e.nodes.drains) != 0 {
+			t.Fatalf("asked %v, drains %v", e.nodes.asked, e.nodes.drains)
+		}
+		e.lbLeaving("default", "web", first)
+		e.reconcile()
+		if !slices.Equal(e.nodes.drains, []string{first}) || e.meta(second)[MetaLeaving] != "" {
+			t.Fatalf("drains %v, meta %v", e.nodes.drains, e.meta(second))
+		}
+
+		// The second one finds a place hours later, and leaves the load balancers then.
+		e.nodes.finishDrain(first)
+		e.advance(3 * time.Hour)
+		e.reconcile()
+		if e.hasEvent("LeaveTimeout") || !slices.Equal(e.nodes.drains, []string{first}) || !slices.Contains(e.nodes.asked[2:], second) {
+			t.Fatalf("drains %v, asked %v", e.nodes.drains, e.nodes.asked)
+		}
+		e.lbLeaving("default", "web", second)
+		e.nodes.reportMeta()
+		e.reconcile()
+		if !slices.Equal(e.nodes.drains, []string{first, second}) {
+			t.Fatalf("drains %v", e.nodes.drains)
+		}
+	})
 	t.Run("a node that was drained and given back before", func(t *testing.T) {
 		e, stuck, _ := setup(t)
 		e.nodes.mu.Lock()
@@ -338,22 +447,26 @@ func TestDeletion_AsksBeforeTheDrain(t *testing.T) {
 	})
 }
 
-func TestAPINodes_DrainPlan(t *testing.T) {
-	answer := func(code int, body string) *APINodes {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			if req.URL.Path != "/v1/node/n1/drain/plan" || req.Method != http.MethodGet {
-				t.Errorf("%s %s", req.Method, req.URL.Path)
-			}
-			w.WriteHeader(code)
-			_, _ = fmt.Fprint(w, body)
-		}))
-		t.Cleanup(srv.Close)
-		client, err := api.NewClient(&api.Config{Address: srv.URL})
-		if err != nil {
-			t.Fatal(err)
+// planAnswer reads the nodes from a server that answers the question for n1.
+func planAnswer(t *testing.T, code int, body string) *APINodes {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/node/n1/drain/plan" || req.Method != http.MethodGet {
+			t.Errorf("%s %s", req.Method, req.URL.Path)
 		}
-		return &APINodes{Client: client}
+		w.WriteHeader(code)
+		_, _ = fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	client, err := api.NewClient(&api.Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
 	}
+	return &APINodes{Client: client}
+}
+
+func TestAPINodes_DrainPlan(t *testing.T) {
+	answer := func(code int, body string) *APINodes { return planAnswer(t, code, body) }
 	plan, err := answer(200, `{"NodeID":"n1","Unplaced":[{"ID":"a","Name":"web.g[0]","Namespace":"default","JobID":"web",
 		"TaskGroup":"g","Kind":"no_place","Reason":"memory","Nodes":2},{"ID":"b","JobID":"db","Kind":"version_held"}],
 		"Hidden":{"no_place":2,"version_held":1},"Unchecked":4}`).DrainPlan(t.Context(), "n1")

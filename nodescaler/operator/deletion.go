@@ -83,6 +83,9 @@ type heldNode struct {
 	// what they said.
 	Asked time.Time
 	Why   string
+	// Leaving is when they said that it has one, and the node began to leave the
+	// load balancers. They are not asked again.
+	Leaving time.Time
 	// isKept says that the status has it already.
 	isKept bool
 }
@@ -108,6 +111,7 @@ func readDeletion(status map[string]any) deletionState {
 		h.Drained, _ = time.Parse(time.RFC3339Nano, fmt.Sprint(doc["drained"]))
 		h.Asked, _ = time.Parse(time.RFC3339, fmt.Sprint(doc["asked"]))
 		h.Why, _ = doc["why"].(string)
+		h.Leaving, _ = time.Parse(time.RFC3339, fmt.Sprint(doc["leaving"]))
 		s.Held[id] = h
 	}
 	return s
@@ -139,6 +143,9 @@ func (s deletionState) doc() map[string]any {
 			}
 			if !h.Asked.IsZero() {
 				doc["asked"], doc["why"] = h.Asked.UTC().Format(time.RFC3339), h.Why
+			}
+			if !h.Leaving.IsZero() {
+				doc["leaving"] = h.Leaving.UTC().Format(time.RFC3339)
 			}
 			held[id] = doc
 		}
@@ -378,10 +385,11 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 		r.deletionFailed(ctx, obj, "reading a node failed", node.ID, err)
 		return false, fmt.Sprintf("node %s: %v", node.Name, err)
 	}
-	held := state.Held[node.ID]
+	held, leaving := state.Held[node.ID], time.Unix(0, obj.DeletionTime)
 	switch {
 	case d.Draining:
 		return false, fmt.Sprintf("the drain of node %s", node.Name)
+	case held != nil && !held.Leaving.IsZero():
 	case held != nil:
 		if isFree, why := r.isFreeToGo(ctx, obj, node, held, plans); !isFree {
 			return false, why
@@ -416,7 +424,18 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 	delete(state.Left, node.ID)
 	// An edge node leaves the load balancers first (edge.go), without new
 	// work meanwhile.
-	if done, why := r.leaveTraffic(ctx, obj, spec, node.ID, node.Name, time.Unix(0, obj.DeletionTime), r.now()); !done {
+	if held != nil {
+		if leaving = held.Leaving; leaving.IsZero() {
+			leaving = r.now()
+		}
+	}
+	if done, why := r.leaveTraffic(ctx, obj, spec, node.ID, node.Name, leaving, r.now()); !done {
+		if d.Meta[MetaLeaving] != "true" {
+			*plans = maxDeletionPlans // the servers do not have the mark yet (drain_plan.go)
+		}
+		if held != nil {
+			held.Leaving = leaving
+		}
 		if d.Eligible {
 			if err := r.Nodes.SetIneligible(ctx, node.ID); err != nil {
 				r.deletionFailed(ctx, obj, "making a node ineligible failed", node.ID, err)

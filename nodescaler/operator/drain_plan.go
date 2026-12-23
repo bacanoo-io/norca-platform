@@ -32,6 +32,11 @@ import (
 //   - The deletion of a group asks once all nodes of the group are out of service, and
 //     keeps the instances whose work has no other place (deletion.go).
 //
+// The servers count the work on nodes that drain already, and on ineligible nodes with
+// the mark norca.lb.leaving (edge.go): it takes its places first. So each node is drained
+// or marked before the servers are asked for the next one. A node tells them its mark
+// some seconds later, and no other node is asked for until then.
+//
 // An error, a timeout or an answer that is not complete is no "yes". Servers that do
 // not know the question leave the operator with what it sees itself: distinct_hosts
 // before the drain (Replaceable), and the work that the drain stopped after it. The
@@ -121,6 +126,13 @@ func (r *Reconciler) askDrainPlan(ctx context.Context, nodeID string) (*DrainPla
 		return nil, fmt.Errorf("the servers did not look at %d allocations of the node in their time", plan.Unchecked)
 	}
 	return plan, nil
+}
+
+// isMarkLate reports a node that leaves the load balancers and whose mark the servers do
+// not have yet.
+func (r *Reconciler) isMarkLate(ctx context.Context, nodeID string) bool {
+	d, err := r.Nodes.Detail(ctx, nodeID)
+	return err == nil && !d.Draining && d.Meta[MetaLeaving] != "true"
 }
 
 // isFree reports a plan without work that has no other place. A nil plan is no answer,

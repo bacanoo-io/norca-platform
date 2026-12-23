@@ -51,6 +51,28 @@ type fakeNodes struct {
 	unchecked       int
 	planErr         error
 	asked           []string
+	// places is how many allocations of a job the other nodes take: the servers
+	// give them to the work of the nodes that go first.
+	places map[string]int
+	// lateMeta says that a node tells the servers its new meta later (reportMeta).
+	lateMeta bool
+	late     map[string]map[string]*string
+}
+
+// isGoing reports a node that drains or leaves the load balancers, as the servers see it.
+func (f *fakeNodes) isGoing(id string) bool {
+	d := f.detail(id)
+	return d.Draining || !d.Eligible && d.Meta[MetaLeaving] == "true"
+}
+
+// reportMeta gives the servers the meta that the nodes hold back.
+func (f *fakeNodes) reportMeta() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id, meta := range f.late {
+		f.setMeta(id, meta)
+	}
+	f.late = nil
 }
 
 func (f *fakeNodes) DrainPlan(_ context.Context, id string) (*DrainPlan, error) {
@@ -64,7 +86,25 @@ func (f *fakeNodes) DrainPlan(_ context.Context, id string) (*DrainPlan, error) 
 		return nil, f.planErr
 	}
 	plan := &DrainPlan{Unchecked: f.unchecked}
+	places := maps.Clone(f.places)
+	for _, n := range f.nodes {
+		if n.ID == id || !f.isGoing(n.ID) {
+			continue
+		}
+		for _, a := range f.detail(n.ID).Allocs {
+			if left, ok := places[a.JobID]; ok {
+				places[a.JobID] = max(left-1, 0)
+			}
+		}
+	}
 	for _, a := range f.detail(id).Allocs {
+		if left, ok := places[a.JobID]; ok {
+			if places[a.JobID]--; left > 0 {
+				continue
+			}
+			plan.Unplaced = append(plan.Unplaced, PlannedAlloc{a, "memory on 2 nodes"})
+			continue
+		}
 		switch {
 		case f.unread[a.JobID]:
 			plan.Hidden++
@@ -84,6 +124,18 @@ type allocServices struct {
 func (f *fakeNodes) SetMeta(_ context.Context, id string, meta map[string]*string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.lateMeta {
+		if f.late == nil {
+			f.late = map[string]map[string]*string{}
+		}
+		f.late[id] = meta
+		return nil
+	}
+	f.setMeta(id, meta)
+	return nil
+}
+
+func (f *fakeNodes) setMeta(id string, meta map[string]*string) {
 	d := f.detail(id)
 	if d.Meta == nil {
 		d.Meta = map[string]string{}
@@ -95,7 +147,6 @@ func (f *fakeNodes) SetMeta(_ context.Context, id string, meta map[string]*strin
 			d.Meta[k] = *v
 		}
 	}
-	return nil
 }
 
 func (f *fakeNodes) AllocServices(_ context.Context, a NodeAlloc) ([]string, time.Duration, error) {
