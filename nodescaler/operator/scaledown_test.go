@@ -393,6 +393,20 @@ func TestScaleDown_WorkLeftAfterTheDrain(t *testing.T) {
 			t.Fatalf("instances %d", len(e.instances()))
 		}
 	})
+	t.Run("it was stopped and finds none", func(t *testing.T) {
+		e, victim := setup(t)
+		e.stopWork(victim, allocs("web", 1))
+		e.reconcile()
+		if len(e.instances()) != 2 {
+			t.Fatal("the instance went at once")
+		}
+		e.advance(placeWait)
+		e.reconcile()
+		c := conditionOf(e.status(), CondScaleDownBlocked)
+		if msg, _ := c["message"].(string); len(e.instances()) != 2 || !e.eligible(victim) || !strings.Contains(msg, "web-a") {
+			t.Fatalf("instances %d, ScaleDownBlocked %+v", len(e.instances()), c)
+		}
+	})
 	t.Run("it finds none", func(t *testing.T) {
 		e, victim := setup(t)
 		e.advance(drainGrace)

@@ -60,6 +60,9 @@ type NodeLister interface {
 	// without the node: an allocation under distinct_hosts needs another
 	// node that holds none of its job (or group). The reason says why not.
 	Replaceable(ctx context.Context, alloc NodeAlloc, nodeID string) (bool, string, error)
+	// Unplaced returns those of the allocations a drain stopped that their job
+	// still needs and that no other allocation has replaced.
+	Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAlloc, error)
 
 	// SetMeta changes the dynamic meta of a node: a nil value removes a key.
 	SetMeta(ctx context.Context, nodeID string, meta map[string]*string) error
@@ -144,11 +147,21 @@ type NodeDetail struct {
 	// Allocs are the allocations that have not finished, those of system
 	// jobs left out: they run on every node and do not make it busy.
 	Allocs []NodeAlloc
+	// Stopped are the allocations that the last drain stopped, those of system
+	// jobs left out, and DrainEnded is when it was complete, else zero. The
+	// scheduler stops the work of a drained node also when it has no other place
+	// for it (Unplaced).
+	Stopped    []NodeAlloc
+	DrainEnded time.Time
 }
 
 // NodeAlloc is an allocation on a node.
 type NodeAlloc struct {
 	ID, Namespace, JobID, Group string
+	// Name is the name within the job, which its replacement has too, and
+	// CreateIndex tells which of the two is newer.
+	Name        string
+	CreateIndex uint64
 }
 
 // APINodes lists the nodes with the Norca API. The node list has no meta, so
@@ -222,24 +235,36 @@ func (n *APINodes) Detail(ctx context.Context, nodeID string) (*NodeDetail, erro
 		Eligible: node.SchedulingEligibility == api.NodeSchedulingEligible,
 		Draining: node.DrainStrategy != nil,
 	}
+	var drainStarted time.Time
 	if node.LastDrain != nil {
-		d.LastDrain = string(node.LastDrain.Status)
+		d.LastDrain, drainStarted = string(node.LastDrain.Status), node.LastDrain.StartedAt
+		if node.LastDrain.Status == api.DrainStatusComplete {
+			d.DrainEnded = node.LastDrain.UpdatedAt
+		}
 	}
 	allocs, _, err := n.Client.Nodes().Allocations(nodeID, q)
 	if err != nil {
 		return nil, err
 	}
 	for _, a := range allocs {
-		if a.DesiredStatus != api.AllocDesiredStatusRun ||
-			(a.ClientStatus != api.AllocClientStatusPending && a.ClientStatus != api.AllocClientStatusRunning) {
-			continue
-		}
 		if a.Job != nil && a.Job.Type != nil && (*a.Job.Type == api.JobTypeSystem || *a.Job.Type == api.JobTypeSysbatch) {
 			continue
 		}
-		d.Allocs = append(d.Allocs, NodeAlloc{ID: a.ID, Namespace: a.Namespace, JobID: a.JobID, Group: a.TaskGroup})
+		na := NodeAlloc{ID: a.ID, Namespace: a.Namespace, JobID: a.JobID, Group: a.TaskGroup, Name: a.Name, CreateIndex: a.CreateIndex}
+		switch {
+		case isWorking(a.DesiredStatus, a.ClientStatus):
+			d.Allocs = append(d.Allocs, na)
+		case a.DesiredStatus == api.AllocDesiredStatusStop && a.DesiredTransition.ShouldMigrate() &&
+			a.NextAllocation == "" && !drainStarted.IsZero() && !time.Unix(0, a.ModifyTime).Before(drainStarted):
+			d.Stopped = append(d.Stopped, na)
+		}
 	}
 	return d, nil
+}
+
+// isWorking reports an allocation that runs or starts and is not told to stop.
+func isWorking(desired, client string) bool {
+	return desired == api.AllocDesiredStatusRun && (client == api.AllocClientStatusPending || client == api.AllocClientStatusRunning)
 }
 
 // Drain implements NodeLister.
@@ -359,7 +384,7 @@ func (n *APINodes) Replaceable(ctx context.Context, alloc NodeAlloc, nodeID stri
 	}
 	holding := map[string]bool{}
 	for _, a := range allocs {
-		if a.DesiredStatus != api.AllocDesiredStatusRun || (a.ClientStatus != api.AllocClientStatusPending && a.ClientStatus != api.AllocClientStatusRunning) {
+		if !isWorking(a.DesiredStatus, a.ClientStatus) {
 			continue
 		}
 		if byJob || a.TaskGroup == alloc.Group {
@@ -389,6 +414,59 @@ func (n *APINodes) Replaceable(ctx context.Context, alloc NodeAlloc, nodeID stri
 	}
 	return false, fmt.Sprintf("allocation %s of job %s needs a node of its own (distinct_hosts) and no other node is free for it",
 		alloc.ID, alloc.JobID), nil
+}
+
+// Unplaced implements NodeLister. An allocation is replaced by a newer one of
+// its name, also when that has ended, and it is not needed any more when its job
+// or group is gone or stopped, or runs its count without it.
+func (n *APINodes) Unplaced(ctx context.Context, stopped []NodeAlloc) ([]NodeAlloc, error) {
+	type jobKey struct{ namespace, id string }
+	byJob := map[jobKey][]NodeAlloc{}
+	var keys []jobKey
+	for _, a := range stopped {
+		k := jobKey{a.Namespace, a.JobID}
+		if byJob[k] == nil {
+			keys = append(keys, k)
+		}
+		byJob[k] = append(byJob[k], a)
+	}
+	var unplaced []NodeAlloc
+	for _, k := range keys {
+		q := (&api.QueryOptions{Namespace: k.namespace}).WithContext(ctx)
+		job, _, err := n.Client.Jobs().Info(k.id, q)
+		if isNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if job.Stop != nil && *job.Stop {
+			continue
+		}
+		counts := map[string]int{}
+		for _, tg := range job.TaskGroups {
+			if tg.Name != nil && tg.Count != nil {
+				counts[*tg.Name] = *tg.Count
+			}
+		}
+		allocs, _, err := n.Client.Jobs().Allocations(k.id, false, q)
+		if err != nil {
+			return nil, err
+		}
+		newest, working := map[string]uint64{}, map[string]int{}
+		for _, a := range allocs {
+			newest[a.Name] = max(newest[a.Name], a.CreateIndex)
+			if isWorking(a.DesiredStatus, a.ClientStatus) {
+				working[a.TaskGroup]++
+			}
+		}
+		for _, a := range byJob[k] {
+			if newest[a.Name] <= a.CreateIndex && working[a.Group] < counts[a.Group] {
+				unplaced = append(unplaced, a)
+			}
+		}
+	}
+	return unplaced, nil
 }
 
 // hasDistinctHosts reports whether the constraints ask for distinct hosts.

@@ -37,8 +37,8 @@ import (
 //     deleted, and the node, once it is down, is purged; a drain that does not
 //     finish within its deadline and a grace time is stopped, the node made
 //     eligible again (DrainStuck), and the group backed off the same way. So is
-//     one that ended at its deadline with work still on the node: the scheduler
-//     stops an allocation only when it has another place for it;
+//     one that left work without another place: it would wait, stopped, for a node,
+//     and it starts again on the one that is given back (rollout_left.go);
 //   - a node that was out of service by hand when it was chosen (ineligible:
 //     drained or made ineligible by a person) is held: when the removal stops
 //     (the scale raised again, a stuck drain), only the operator's own drain
@@ -320,7 +320,7 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 			continue
 		}
 		if left := ro.left(inst.ID); left != nil {
-			reasons = append(reasons, workLeft(node.Name, left.Allocs))
+			reasons = append(reasons, workLeft(node.Name, left.Allocs, left.Stopped))
 			continue
 		}
 		if spec.selector() == selectorEmpty {
@@ -480,14 +480,20 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			r.downFailed(ctx, obj, "reading a node failed", m.Node, err)
 			return
 		}
+		var waiting []NodeAlloc // stopped, without another place
+		if isComplete(d) {
+			if waiting, err = r.Nodes.Unplaced(ctx, d.Stopped); err != nil {
+				r.downFailed(ctx, obj, "reading the work of a node failed", m.Node, err)
+				return
+			}
+		}
 		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
-		case isComplete(d) && len(d.Allocs) == 0:
+		case isComplete(d) && len(d.Allocs)+len(waiting) == 0:
 			m.Phase, m.Started = phaseDeleting, now
 			r.deleteInstance(ctx, obj, client, group, o, m, now)
-		case isComplete(d) && !isOverdue:
-			// The drain ended at its deadline: the scheduler still looks for a
-			// place for the rest.
+		case isComplete(d) && !isOverdue && (len(waiting) == 0 || now.Sub(d.DrainEnded) < placeWait):
+			// The scheduler still has to look for a place (rollout_left.go).
 		case !d.Draining || isOverdue:
 			// Canceled by someone else, stuck, or with work that has no other
 			// place: the node stays.
@@ -498,8 +504,10 @@ func (r *Reconciler) continueRemoval(ctx context.Context, obj *api.CustomObject,
 			r.backToTraffic(ctx, m.Node)
 			why := fmt.Sprintf("the drain of node %s did not finish in %s", m.Node, spec.drainDeadline()+drainGrace)
 			switch {
+			case len(waiting) > 0:
+				why = workLeft(m.Node, waiting, true)
 			case isComplete(d):
-				why = workLeft(m.Node, d.Allocs)
+				why = workLeft(m.Node, d.Allocs, false)
 			case !d.Draining:
 				why = fmt.Sprintf("the drain of node %s was stopped (%s)", m.Node, d.LastDrain)
 			}

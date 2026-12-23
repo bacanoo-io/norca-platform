@@ -61,23 +61,29 @@ const (
 )
 
 // deletionState is status.deletion: the policy being applied, when each
-// instance was deleted (its node is waited for, up to downWait), and what the
-// deletion waits for.
+// instance was deleted (its node is waited for, up to downWait), what the
+// deletion waits for, and the work that the drains stopped and that has no other
+// place.
 type deletionState struct {
 	Policy  string
 	Deleted map[string]time.Time // by the operator's name of the instance
 	Waiting []string
+	Left    map[string][]NodeAlloc // by node ID
 }
 
 func readDeletion(status map[string]any) deletionState {
 	d, _ := status["deletion"].(map[string]any)
-	s := deletionState{Deleted: map[string]time.Time{}}
+	s := deletionState{Deleted: map[string]time.Time{}, Left: map[string][]NodeAlloc{}}
 	s.Policy, _ = d["policy"].(string)
 	deleted, _ := d["deleted"].(map[string]any)
 	for name, at := range deleted {
 		if t, err := time.Parse(time.RFC3339, fmt.Sprint(at)); err == nil {
 			s.Deleted[name] = t
 		}
+	}
+	left, _ := d["workLeft"].(map[string]any)
+	for id, allocs := range left {
+		s.Left[id] = readAllocs(allocs)
 	}
 	return s
 }
@@ -91,7 +97,15 @@ func (s deletionState) doc() map[string]any {
 	for _, w := range s.Waiting {
 		waiting = append(waiting, w)
 	}
-	return map[string]any{"policy": s.Policy, "deleted": deleted, "waiting": waiting}
+	d := map[string]any{"policy": s.Policy, "deleted": deleted, "waiting": waiting}
+	if len(s.Left) > 0 {
+		left := map[string]any{}
+		for id, allocs := range s.Left {
+			left[id] = allocDocs(allocs)
+		}
+		d["workLeft"] = left
+	}
+	return d
 }
 
 // deleteGroup deals with the instances of a group marked for deletion, and
@@ -152,7 +166,7 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 			continue
 		}
 		if policy == deletionDrain && isLive(inst) && hasNode && node.Ready {
-			done, why := r.drainForDeletion(ctx, obj, spec, node)
+			done, why := r.drainForDeletion(ctx, obj, spec, state, node)
 			if !done {
 				state.Waiting = append(state.Waiting, why)
 				continue
@@ -258,7 +272,7 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 // drainForDeletion drains the node of an instance of a deleted group, and
 // reports whether the drain is complete and left no work on the node, or what is
 // waited for.
-func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject, spec *groupSpec, node Node) (bool, string) {
+func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject, spec *groupSpec, state deletionState, node Node) (bool, string) {
 	d, err := r.Nodes.Detail(ctx, node.ID)
 	if errors.Is(err, ErrNodeNotFound) {
 		return true, ""
@@ -270,15 +284,34 @@ func (r *Reconciler) drainForDeletion(ctx context.Context, obj *api.CustomObject
 	switch {
 	case d.Draining:
 		return false, fmt.Sprintf("the drain of node %s", node.Name)
-	case isComplete(d) && !d.Eligible && len(d.Allocs) > 0:
-		// The drain ended at its deadline, and the scheduler has no other place
-		// for the rest (rollout_left.go). It moves the work when one comes up,
-		// so the drain is not started again.
-		return false, workLeft(node.Name, d.Allocs)
 	case isComplete(d) && !d.Eligible:
-		// Drained, and not made eligible again since.
-		return true, ""
+		// Drained, and not made eligible again since. Work without another place
+		// (rollout_left.go) is waited for: the scheduler places it when one comes
+		// up, so the drain is not started again.
+		if len(d.Allocs) > 0 {
+			return false, workLeft(node.Name, d.Allocs, false)
+		}
+		// The servers forget a stopped allocation after some time, so the status
+		// remembers it.
+		stopped := slices.Clone(state.Left[node.ID])
+		for _, a := range d.Stopped {
+			if !slices.ContainsFunc(stopped, func(b NodeAlloc) bool { return a.ID == b.ID }) {
+				stopped = append(stopped, a)
+			}
+		}
+		waiting, err := r.Nodes.Unplaced(ctx, stopped)
+		if err != nil {
+			r.deletionFailed(ctx, obj, "reading the work of a node failed", node.ID, err)
+			return false, fmt.Sprintf("node %s: %v", node.Name, err)
+		}
+		if len(waiting) == 0 {
+			delete(state.Left, node.ID)
+			return true, ""
+		}
+		state.Left[node.ID] = waiting
+		return false, workLeft(node.Name, waiting, true)
 	}
+	delete(state.Left, node.ID)
 	// An edge node leaves the load balancers first (edge.go), without new
 	// work meanwhile.
 	if done, why := r.leaveTraffic(ctx, obj, spec, node.ID, node.Name, time.Unix(0, obj.DeletionTime), r.now()); !done {

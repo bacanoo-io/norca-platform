@@ -64,9 +64,8 @@ import (
 //
 // A drain that ended with work left on the node, or that hangs, gives the node
 // back in the same way (DrainStuck). A node whose work has no other place is
-// remembered (rollout_left.go): it raises RollBlocked, and when the new node was
-// no place either, it is tried again without one. At its hard limit a node goes
-// with the work that is left, which the event WorkStopped names.
+// remembered (rollout_left.go) and raises RollBlocked. At its hard limit a node
+// goes with the work that is left, which the event WorkStopped names.
 //
 // A week before its hard limit (an eighth of its life for a short one) a node
 // not being replaced raises a Rolling event, once. RollBehind is raised early
@@ -408,6 +407,9 @@ func (r *Reconciler) roll(ctx context.Context, obj *api.CustomObject, client *pr
 		// The last new node was no place for the work of this one: none is
 		// asked for until the node is empty.
 		left := ro.left(c.inst.ID)
+		if left != nil && left.Stopped && !atLimit {
+			continue // a try would only stop its work once more
+		}
 		isNoUse := left != nil && left.Surged
 		surge := surging < spec.maxSurge() && !backedOff && !isNoUse
 		if surge {
@@ -706,24 +708,28 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 
 	case phaseDraining:
 		d, err := r.Nodes.Detail(ctx, m.Node)
+		var waiting []NodeAlloc // stopped, without a place on the new node or another
+		if err == nil && m.Surge && isComplete(d) {
+			waiting, err = r.Nodes.Unplaced(ctx, d.Stopped)
+		}
 		isOverdue := now.Sub(m.Started) > spec.drainDeadline()+drainGrace
 		switch {
 		case errors.Is(err, ErrNodeNotFound):
 			r.deleteOld(ctx, obj, client, group, o, m, now)
 		case err != nil:
 			r.rollFailed(ctx, obj, "reading a node failed", m.Node, err)
-		case isComplete(d) && len(d.Allocs) == 0:
+		case isComplete(d) && len(d.Allocs)+len(waiting) == 0:
 			r.deleteOld(ctx, obj, client, group, o, m, now)
-		case isComplete(d) && !isOverdue:
-			// The drain ended at its deadline: the scheduler still looks for a
-			// place for the rest.
-		case isOverdue && !m.Expires.IsZero() && !now.Before(m.Expires):
+		case isComplete(d) && !isOverdue && (len(waiting) == 0 || now.Sub(d.DrainEnded) < placeWait):
+			// The scheduler still has to look for a place.
+		case isOverdue && !m.Expires.IsZero() && !now.Before(m.Expires),
+			len(waiting) > 0 && !m.Expires.IsZero() && !now.Before(m.Expires):
 			// The end of its certificate would take the node anyway.
 			r.deleteOld(ctx, obj, client, group, o, m, now)
-			if m.Phase == phaseDeleted && len(d.Allocs) > 0 {
+			if left := slices.Concat(d.Allocs, waiting); m.Phase == phaseDeleted && len(left) > 0 {
 				r.event(ctx, obj, api.ObjectEventTypeWarning, "WorkStopped",
 					fmt.Sprintf("node %s went at its hard age limit with %d allocations its drain did not move: %s",
-						m.NodeName, len(d.Allocs), allocNames(d.Allocs)))
+						m.NodeName, len(left), allocNames(left)))
 			}
 		case !d.Draining || isOverdue:
 			if err := r.giveBack(ctx, m.Node, m.Held, d.Draining); err != nil {
@@ -733,9 +739,12 @@ func (r *Reconciler) continueReplacement(ctx context.Context, obj *api.CustomObj
 			r.backToTraffic(ctx, m.Node)
 			why := fmt.Sprintf("the drain of node %s did not finish in %s", m.NodeName, spec.drainDeadline()+drainGrace)
 			switch {
+			case len(waiting) > 0:
+				why = workLeft(m.NodeName, waiting, true)
+				ro.setLeft(spec, m, waiting, true)
 			case isComplete(d):
-				why = workLeft(m.NodeName, d.Allocs)
-				ro.setLeft(spec, m, d.Allocs)
+				why = workLeft(m.NodeName, d.Allocs, false)
+				ro.setLeft(spec, m, d.Allocs, false)
 			case !d.Draining:
 				why = fmt.Sprintf("the drain of node %s was stopped (%s)", m.NodeName, d.LastDrain)
 			}

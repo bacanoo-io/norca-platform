@@ -215,6 +215,34 @@ func TestDeletion_WorkLeftAfterTheDrain(t *testing.T) {
 	}
 }
 
+// Work that the drain stopped holds the instance too, also when the servers have
+// forgotten the allocation.
+func TestDeletion_WorkStoppedByTheDrain(t *testing.T) {
+	e, _ := deletionEnv(t, nil)
+	e.reconcile()
+	e.stopWork("n1", allocs("web", 1))
+	e.reconcile()
+	e.nodes.mu.Lock()
+	e.nodes.detail("n1").Stopped = nil
+	e.nodes.mu.Unlock()
+	for range 5 {
+		e.advance(time.Hour)
+		e.reconcile()
+	}
+	if e.gone() {
+		t.Fatal("the group and its instance went with the work waiting")
+	}
+	waiting, _ := e.status()["deletion"].(map[string]any)["waiting"].([]any)
+	if len(e.instances()) != 1 || len(waiting) != 1 || !strings.Contains(waiting[0].(string), "web-a") || len(e.nodes.drains) != 1 {
+		t.Fatalf("instances %v, waiting %v, drains %v", e.instanceIDs(), waiting, e.nodes.drains)
+	}
+	e.nodes.unplaced = nil // it has a place now
+	e.reconcile()
+	if len(e.instances()) != 0 {
+		t.Fatalf("instances %v", e.instanceIDs())
+	}
+}
+
 func TestDeletion_NodeStaysUp(t *testing.T) {
 	e, _ := deletionEnv(t, map[string]any{"deletion": map[string]any{"policy": "terminate"}})
 	e.reconcile()

@@ -37,6 +37,8 @@ type fakeNodes struct {
 	// irreplaceable names the jobs whose allocations could not be placed
 	// again without their node.
 	irreplaceable map[string]bool
+	// unplaced names the jobs whose stopped allocations wait for a place.
+	unplaced map[string]bool
 	// services are the services of the allocations, by allocation ID.
 	services map[string]allocServices
 }
@@ -181,6 +183,18 @@ func (f *fakeNodes) Replaceable(_ context.Context, a NodeAlloc, _ string) (bool,
 		return false, "job " + a.JobID + " needs a node of its own", nil
 	}
 	return true, "", nil
+}
+
+func (f *fakeNodes) Unplaced(_ context.Context, stopped []NodeAlloc) ([]NodeAlloc, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []NodeAlloc
+	for _, a := range stopped {
+		if f.unplaced[a.JobID] {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 // setDetail sets what a node reports.
