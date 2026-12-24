@@ -94,34 +94,206 @@ func TestRepair_Settings(t *testing.T) {
 	}
 }
 
-// When half or more of the nodes of a group are down, what failed is what
-// they share: nothing is repaired, and the condition says so.
-func TestRepair_HeldWhenTooManyAreDown(t *testing.T) {
-	e := repairEnv(t, 4, nil)
+// down sets the nodes down.
+func (e *env) down(nodes ...string) {
+	for _, id := range nodes {
+		e.nodes.downSince(id, e.now)
+	}
+}
+
+// joinNew lets the nodes of the instances join that have none, and returns them.
+func (e *env) joinNew() (joined []string) {
+	e.t.Helper()
+	before := e.nodeIDs()
+	e.joinAll(nil)
+	for _, id := range e.nodeIDs() {
+		if !slices.Contains(before, id) {
+			joined = append(joined, id)
+		}
+	}
+	return joined
+}
+
+// repairs checks how many nodes were replaced, and the reason of RepairHeld ("NotHeld" when
+// it is false).
+func (e *env) repairs(when string, want int, reason string) {
+	e.t.Helper()
+	e.reconcile()
+	c := conditionOf(e.status(), CondRepairHeld)
+	if got := e.eventCount("NodeRepaired"); got != want || c["reason"] != reason || (c["status"] == "True") != (reason != "NotHeld") {
+		e.t.Fatalf("%s: %d nodes replaced, want %d; RepairHeld %+v, want %s", when, got, want, c, reason)
+	}
+}
+
+// When half or more of the nodes of a group are down, they are replaced one after the
+// other, the next one when the replacement of the last is ready, until all are back.
+func TestRepair_OneAtATimeWhenTooManyAreDown(t *testing.T) {
+	for _, n := range []int{2, 4} {
+		e := repairEnv(t, n, nil)
+		old := e.instanceIDs()
+		e.down(e.nodeIDs()...)
+		e.advance(14 * time.Minute)
+		e.repairs("a short outage", 0, "NotHeld")
+
+		for i := range n {
+			e.advance(2 * time.Minute)
+			for range 3 {
+				e.repairs("the replacement has not joined", i+1, reasonAfter(n, i))
+				e.advance(time.Minute)
+			}
+			e.joinNew()
+		}
+		e.repairs("all are replaced", n, "NotHeld")
+		if len(e.instanceIDs()) != n || slices.ContainsFunc(e.instanceIDs(), func(id string) bool { return slices.Contains(old, id) }) {
+			t.Fatalf("instances %v, before %v", e.instanceIDs(), old)
+		}
+		if _, ok := e.status()["repair"]; ok {
+			t.Fatalf("status.repair is left: %v", e.status()["repair"])
+		}
+		if got := e.eventCount(CondRepairHeld); got != 1 {
+			t.Fatalf("RepairHeld events: %d", got)
+		}
+	}
+}
+
+// reasonAfter is the reason of RepairHeld while the replacement of node i of n joins, all
+// n being down at first.
+func reasonAfter(n, i int) string {
+	if left := n - i; left >= 2 && left*2 >= n {
+		return reasonTooManyDown
+	}
+	return "NotHeld"
+}
+
+// A replacement that does not join, that the provider reports as failed or whose node goes
+// down is followed by no other one, whatever the time, also with a new operator.
+func TestRepair_NoSecondReplacement(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		fail func(e *env)
+		left int // instances
+		more int // nodes replaced for a new template
+	}{
+		{"it does not join", func(e *env) { e.advance(16 * time.Minute) }, 4, 0},
+		{"the provider reports it as failed", func(e *env) {
+			for _, inst := range e.instances() {
+				if !slices.Contains(e.nodeIDs(), "node-"+inst.Name) {
+					e.mock.Fail("dc1", inst.ID, "Quota", "no room")
+				}
+			}
+		}, 3, 0},
+		{"its node goes down", func(e *env) { e.down(e.joinNew()...) }, 4, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := repairEnv(t, 4, nil)
+			nodes := e.nodeIDs()
+			e.down(nodes...)
+			e.advance(16 * time.Minute)
+			e.repairs("the first", 1, reasonTooManyDown)
+			tt.fail(e)
+			for range 50 {
+				e.repairs("it failed", 1, reasonReplacementFailed)
+				e.advance(20 * time.Minute)
+			}
+			if got := len(e.instances()); got != tt.left {
+				t.Fatalf("%d instances, want %d", got, tt.left)
+			}
+			if got := e.eventCount(CondRepairHeld); got != 2 {
+				t.Fatalf("RepairHeld events: %d", got)
+			}
+
+			// A new template is a new chance, for one instance.
+			made := lastRequest(e.status())
+			e.putGroup(4, map[string]any{"node": map[string]any{"parameters": map[string]any{"image": "next"}}})
+			e.reconcile()
+			e.repairs("a new template", 1+tt.more, reasonTooManyDown)
+			if got := lastRequest(e.status()); got != made+1 || len(e.instances()) != 4 {
+				t.Fatalf("request %d after %d, %d instances", got, made, len(e.instances()))
+			}
+		})
+	}
+}
+
+// When the outage is over the group gets back to its scale, and an outage that is over
+// before repair.after costs nothing.
+func TestRepair_OutageEnds(t *testing.T) {
+	e := repairEnv(t, 3, nil)
 	nodes := e.nodeIDs()
-	before := e.instanceIDs()
+	for range 5 {
+		e.down(nodes...)
+		e.advance(10 * time.Minute)
+		e.repairs("a short outage", 0, "NotHeld")
+		for _, id := range nodes {
+			e.nodes.up(id)
+		}
+		e.advance(2 * time.Hour)
+		e.repairs("over", 0, "NotHeld")
+	}
 
-	e.nodes.downSince(nodes[0], e.now)
-	e.nodes.downSince(nodes[1], e.now)
-	e.advance(20 * time.Minute)
+	e.down(nodes...)
+	e.advance(16 * time.Minute)
+	e.repairs("a long outage", 1, reasonTooManyDown)
+	e.advance(16 * time.Minute)
+	e.repairs("the replacement does not join", 1, reasonReplacementFailed)
+	e.advance(5 * time.Hour)
+	e.repairs("still down", 1, reasonReplacementFailed)
+	made := lastRequest(e.status())
+	for _, id := range nodes {
+		e.nodes.up(id)
+	}
+
+	// The replacement has the time to join again, and is replaced when it does not.
+	for range 2 {
+		e.repairs("over", 1, "NotHeld")
+		if got := lastRequest(e.status()); got != made || len(e.instances()) != 3 {
+			t.Fatalf("request %d after %d, %d instances", got, made, len(e.instances()))
+		}
+		e.advance(10 * time.Minute)
+	}
 	e.reconcile()
+	if got := lastRequest(e.status()); got != made+1 || len(e.instances()) != 3 {
+		t.Fatalf("request %d after %d, %d instances", got, made, len(e.instances()))
+	}
+}
 
-	if e.eventCount("NodeRepaired") != 0 || !slices.Equal(before, e.instanceIDs()) {
-		t.Fatalf("repaired with half of the group down: events %d", e.eventCount("NodeRepaired"))
+// While no instance is asked for, none is deleted when too many nodes are down: the
+// autoscaler has set no scale, or the nodes do not join.
+func TestRepair_HeldWhenNoneIsAskedFor(t *testing.T) {
+	e := repairEnv(t, 3, map[string]any{"enforce": true})
+	e.putGroup(0, map[string]any{"enforce": true, "replicas": nil})
+	e.down(e.nodeIDs()...)
+	e.advance(time.Hour)
+	e.repairs("no scale", 0, reasonNotReplaced)
+	if got := len(e.instances()); got != 3 {
+		t.Fatalf("%d instances", got)
 	}
-	if c := conditionOf(e.status(), CondRepairHeld); c["status"] != "True" || c["reason"] != "TooManyDown" {
-		t.Fatalf("RepairHeld: %+v", c)
-	}
-	if e.eventCount(CondRepairHeld) != 1 {
-		t.Fatalf("RepairHeld events: %d", e.eventCount(CondRepairHeld))
+}
+
+// status.repair is written before the instance is deleted: when that is lost, or the
+// deletion fails, the next look deletes one instance and not two.
+func TestRepair_LostWrites(t *testing.T) {
+	e := repairEnv(t, 3, nil)
+	e.down(e.nodeIDs()...)
+	e.advance(16 * time.Minute)
+	status := e.status()
+	e.repairs("the first", 1, reasonTooManyDown)
+
+	// The write after the deletion is lost.
+	status["repair"] = e.status()["repair"]
+	e.setStatus(status)
+	e.repairs("again", 1, reasonTooManyDown)
+	if got := len(e.instances()); got != 3 {
+		t.Fatalf("%d instances", got)
 	}
 
-	// It is told once, not at every look.
-	e.advance(time.Minute)
-	e.reconcile()
-	if e.eventCount(CondRepairHeld) != 1 {
-		t.Fatalf("RepairHeld events after another look: %d", e.eventCount(CondRepairHeld))
-	}
+	// The deletion did not happen.
+	e = repairEnv(t, 3, nil)
+	e.down(e.nodeIDs()...)
+	e.advance(16 * time.Minute)
+	status = e.status()
+	status["repair"] = (map[string]any{"request": lastRequest(status), "revision": readJoinState(status).Revision})
+	e.setStatus(status)
+	e.repairs("not deleted", 1, reasonTooManyDown)
 }
 
 // The only node of a group is repaired: one node down is never "too many".

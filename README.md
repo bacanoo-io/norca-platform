@@ -102,7 +102,7 @@ The operator writes the status of the group:
 | `lastRequest` | The number of the last request. |
 | `pendingRequests` | The requests the provider answered whose instances its listing has not all shown: `number`, `count` (the instances the request made), `at` (when it was made, the last time), `asks` (how many times it was made), `asked` (the largest number of instances it was made for: its instances have the names `<base>-<number>-1` to `-<asked>`), `listed` (the IDs of the instances a listing has shown) and `listedNames` (their names: a request made again does not name them). |
 | `join` | The join failures in a row (`failures`, `lastFailure`) and the template (`revision`) and `resumed` generation they count for. |
-| `conditions` | `ProviderAvailable` (`UnknownProvider`, `ProviderUnavailable`, `UnknownGroup`, `InvalidProvider`), `Provisioned` (`Quota`, `NoCapacity`, `Invalid`, `ProviderError`, `JoinFailing`, `NotListed`), `JoinFailing` (`TooManyFailures`), `ForeignNode` and `NetworkCovered` (`Covered`, `NotCovered`, `NetworkUnchecked`, `NoNetwork`). |
+| `conditions` | `ProviderAvailable` (`UnknownProvider`, `ProviderUnavailable`, `UnknownGroup`, `InvalidProvider`), `Provisioned` (`Quota`, `NoCapacity`, `Invalid`, `ProviderError`, `JoinFailing`, `NotListed`), `JoinFailing` (`TooManyFailures`), `RepairHeld` (`TooManyDown`, `ReplacementFailed`, `NotReplaced`), `ForeignNode` and `NetworkCovered` (`Covered`, `NotCovered`, `NetworkUnchecked`, `NoNetwork`). |
 | `strayNodes` | Nodes of the group without an instance: `node`, `name`, `instance`, `kind` (`gone`: down, what is left of a deleted instance; `foreign`: ready). |
 | `madeIneligible` | The nodes the operator made ineligible because the provider did not have their instance (`node`, `name`, `at`): only these are made eligible again, when the listing shows their instance. |
 
@@ -115,9 +115,18 @@ instance and removes none, and the message of `Provisioned` says so. In a
 group that the autoscaler does not write to (`enforce = false`, or
 `engine = "external"`) a missing `spec.replicas` is the minimum.
 
-When all nodes of a group are down, the operator repairs none of them
-(`RepairHeld`), but it makes the instance that the autoscaler asks for beside
-them when work waits.
+**Nodes that stay down** for `repair.after` (15 minutes by default) are
+replaced, and `spec.replicas` stays as it is. When half or more of the nodes,
+at least two, are down, one node is replaced, and the next one only when the
+replacement is ready: an outage costs one machine, and nodes that are really
+dead come back one after the other. `RepairHeld` is `True` then, with the
+reason `TooManyDown`. When the replacement does not join in `join.deadline`, or
+goes down as well, no other one is made until fewer than half are down or the
+template of the group changes (`ReplacementFailed`). It stays, as it may join
+when the others come back, and it has `join.deadline` again from then on.
+`NotReplaced` says that none can be replaced: they are protected, or no
+instance is asked for at the moment. `status.repair` keeps the last
+replacement. With `repair.enabled = false` no node is replaced.
 
 **A node at its age limit** is removed before its new node is there only when
 the provider refuses new instances and the headroom of the group covers it.

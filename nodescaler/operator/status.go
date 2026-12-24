@@ -136,10 +136,19 @@ func lastRequest(status map[string]any) int64 {
 
 // conditionStatusOf returns the status of a condition of a status.
 func conditionStatusOf(status map[string]any, typ string) string {
+	return conditionField(status, typ, "status")
+}
+
+// conditionReasonOf returns the reason of a condition of a status.
+func conditionReasonOf(status map[string]any, typ string) string {
+	return conditionField(status, typ, "reason")
+}
+
+func conditionField(status map[string]any, typ, field string) string {
 	list, _ := status["conditions"].([]any)
 	for _, item := range list {
 		if m, ok := item.(map[string]any); ok && m["type"] == typ {
-			s, _ := m["status"].(string)
+			s, _ := m[field].(string)
 			return s
 		}
 	}

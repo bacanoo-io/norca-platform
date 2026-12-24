@@ -164,6 +164,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 	prev := previousRecords(status)
 	deadline, slowAfter := spec.joinDeadline(), spec.slowAfter()
 	o.slow = map[string]bool{}
+	awaited := r.awaitedReplacement(obj.Name, status, spec, now)
 
 	kept := o.instances[:0]
 	for _, inst := range o.instances {
@@ -174,7 +175,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 		case inst.State == provider.StateFailed:
 			failure = fmt.Sprintf("instance %s failed: %s %s", inst.ID, inst.Reason, inst.Message)
 		case (inst.State == provider.StateCreating || inst.State == provider.StateRunning) && !hasNode &&
-			!inst.CreatedAt.IsZero() && age > deadline:
+			!inst.CreatedAt.IsZero() && age > deadline && !awaited(inst.RequestID):
 			failure = fmt.Sprintf("the node of instance %s did not join in %s", inst.ID, deadline)
 		}
 		if failure != "" {

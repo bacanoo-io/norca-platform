@@ -59,28 +59,6 @@ func TestReplicas_TakenOut(t *testing.T) {
 	}
 }
 
-// All nodes of a group are down, so none is repaired. The one that the autoscaler asks
-// for beside them is made all the same.
-func TestRepair_HeldDoesNotHoldTheScale(t *testing.T) {
-	e := repairEnv(t, 3, nil)
-	for _, id := range e.nodeIDs() {
-		e.nodes.downSince(id, e.now)
-	}
-	e.advance(20 * time.Minute)
-	e.reconcile()
-	if c := conditionOf(e.status(), CondRepairHeld); c["status"] != "True" {
-		t.Fatalf("RepairHeld: %+v", c)
-	}
-	e.putGroup(4, nil)
-	e.reconcile()
-	if n := len(e.instanceIDs()); n != 4 {
-		t.Fatalf("%d instances, want 4", n)
-	}
-	if e.eventCount("NodeRepaired") != 0 {
-		t.Fatal("a node was repaired")
-	}
-}
-
 // The headroom covers a node that is removed first only when it is there at any time.
 func TestHeadroom_Windows(t *testing.T) {
 	window := func(fields map[string]any) map[string]any { return map[string]any{"w": fields} }

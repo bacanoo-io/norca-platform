@@ -332,6 +332,18 @@ func (f *fakeNodes) downSince(id string, since time.Time) {
 	f.detail(id).Ready = false
 }
 
+// up marks a node that was down as ready.
+func (f *fakeNodes) up(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.nodes {
+		if f.nodes[i].ID == id {
+			f.nodes[i].Ready, f.nodes[i].DownSince = true, time.Time{}
+		}
+	}
+	f.detail(id).Ready = true
+}
+
 func (f *fakeNodes) madeIneligible() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -367,9 +367,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	js := r.trackJoins(ctx, obj, client, group, spec, o, prevStatus, now)
 
 	// The instances of nodes that have been down for long are replaced.
-	repairCond := r.repairDown(ctx, obj, client, group, spec, o, &js, now)
-	if repairCond.Status == "True" && conditionStatusOf(prevStatus, CondRepairHeld) != "True" {
-		r.event(ctx, obj, api.ObjectEventTypeWarning, CondRepairHeld, repairCond.Message)
+	repaired := r.repairDown(ctx, obj, client, group, spec, o, &js, pend, !undecided && js.Failures < spec.maxFailures(), now)
+	if c := repaired.cond; c.Status == "True" && (conditionStatusOf(prevStatus, CondRepairHeld) != "True" ||
+		c.Reason == reasonReplacementFailed && conditionReasonOf(prevStatus, CondRepairHeld) != c.Reason) {
+		r.event(ctx, obj, api.ObjectEventTypeWarning, CondRepairHeld, c.Message)
 	}
 	r.purgeDeleted(ctx, obj, &js, now)
 	failing := js.Failures >= spec.maxFailures()
@@ -391,7 +392,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	// The instances of the request to ask for, by their index in it: the
 	// first ones of a new request.
 	var indexes []int
-	for i := 1; int64(i) <= want-live; i++ {
+	missing := want - live - repaired.open
+	for i := 1; int64(i) <= missing; i++ {
 		indexes = append(indexes, i)
 	}
 	// A request whose instances the listing still does not show after the
@@ -401,7 +403,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	// left makes what the request names: so it names only instances no
 	// listing has shown, and no more than what is missing now (pending.go).
 	var again *pendingRequest
-	if want > live {
+	if missing > 0 {
 		for again == nil {
 			p := r.overdueRequest(pend, now)
 			if p == nil {
@@ -417,7 +419,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 				continue
 			}
 			again, seq = p, p.Number
-			indexes = unlisted[:min(int64(len(unlisted)), want-live)]
+			indexes = unlisted[:min(int64(len(unlisted)), missing)]
 		}
 	} else {
 		pend = slices.DeleteFunc(pend, func(p *pendingRequest) bool { return p.overdue(now, r.cfg.ListGrace) })
@@ -432,7 +434,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 		provisioned = condition{Type: CondProvisioned, Status: "False", Reason: CondJoinFailing,
 			Message: fmt.Sprintf("%d instances for a scale of %d; none is asked for while the nodes do not join", live, want)}
 	}
-	if !failing && want > live {
+	if repaired.open > 0 {
+		provisioned.Message += "; none is asked for in the place of the replacement that failed (" + CondRepairHeld + ")"
+	}
+	if !failing && missing > 0 {
 		reqID := r.requestID(obj.Name, seq)
 		instances, issued, joined, err := r.describe(ctx, obj, spec, seq, indexes, now)
 		switch {
@@ -559,7 +564,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 		}
 		setCondition(status, foreignCond, now)
 		setCondition(status, netCond, now)
-		setCondition(status, repairCond, now)
+		setCondition(status, repaired.cond, now)
+		repaired.last.put(status)
 		setCondition(status, joinCondition(js, spec.maxFailures()), now)
 		status["observedGeneration"] = obj.Generation
 		status[supportsKey] = supported()
@@ -822,14 +828,19 @@ func (r *Reconciler) requestID(group string, seq int64) string {
 // status.pendingRequests and its instances count as live (pending.go).
 func (r *Reconciler) nextRequest(obj *api.CustomObject, instances []provider.Instance) int64 {
 	last := lastRequest(normalize(obj.Status))
-	prefix := r.cfg.Region + "/" + obj.Name + "/"
 	for _, inst := range instances {
-		if n, err := strconv.ParseInt(strings.TrimPrefix(inst.RequestID, prefix), 10, 64); err == nil &&
-			strings.HasPrefix(inst.RequestID, prefix) && n > last {
-			last = n
+		if n, ok := r.requestNumber(obj.Name, inst.RequestID); ok {
+			last = max(last, n)
 		}
 	}
 	return last + 1
+}
+
+// requestNumber is the number of the request with the ID, when it is one of the group.
+func (r *Reconciler) requestNumber(group, id string) (int64, bool) {
+	number, ok := strings.CutPrefix(id, r.cfg.Region+"/"+group+"/")
+	n, err := strconv.ParseInt(number, 10, 64)
+	return n, ok && err == nil
 }
 
 // nodeRecords is status.nodes: an entry per instance with its node, the phase
