@@ -27,9 +27,9 @@ import (
 // last failure. When its node joins, the row of failures and the stop end; when it does
 // not, the time starts again. No instance is tried while another one has no node yet, so
 // there is one at most that may not join, and none while the repair makes a replacement of
-// its own (repair.go), which is a try as well. The time counts from the last request too:
-// a machine that is gone before its node joined is no failure, and is not followed by the
-// next one at once. status.join keeps both, so another operator goes on with it.
+// its own (repair.go), which is a try as well. The time counts from the last request too, and
+// from the look that finds a machine gone before its node joined: that is no failure, and is
+// not followed by the next one at once. status.join keeps both, so another operator goes on with it.
 //
 // A node still joining after join.slow_after no longer counts as capacity
 // (status.joining): the autoscaler may ask for others for new work. It stays in
@@ -223,6 +223,10 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 	o.slow = map[string]bool{}
 	awaited := r.awaitedReplacement(obj.Name, status, spec, now)
 
+	isListed := map[string]bool{}
+	for _, inst := range o.instances {
+		isListed[inst.ID] = true
+	}
 	kept := o.instances[:0]
 	for _, inst := range o.instances {
 		node, hasNode := o.nodeOf[instanceKey(inst)]
@@ -276,6 +280,14 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 	}
 	o.instances = kept
 	if j.isStopped(spec) {
+		// A machine without a node that the last status names is gone: another look deleted
+		// it and its status was not written, or somebody else did. The time starts now. Once,
+		// that is so too for one that the listing does not show yet.
+		for id, rec := range prev {
+			if !rec.joined && !isListed[id] {
+				j.Since = now
+			}
+		}
 		// A try whose status was not written is noted when it is listed.
 		for _, inst := range o.instances {
 			n, _ := r.requestNumber(obj.Name, inst.RequestID)

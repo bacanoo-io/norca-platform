@@ -4,6 +4,7 @@
 package operator
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -355,8 +356,9 @@ func TestJoin_TryIsMadeOnce(t *testing.T) {
 		if err := e.mock.Delete(t.Context(), "dc1", e.instances()[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		e.advance(59 * time.Minute)
 		e.stopped("it is gone", 0, "TooManyFailures")
+		e.advance(59 * time.Minute)
+		e.stopped("not yet", 0, "TooManyFailures")
 		e.advance(time.Minute)
 		e.stopped("the next", 1, "WaitingForJoin")
 	})
@@ -394,6 +396,31 @@ func TestJoin_TryIsMadeOnce(t *testing.T) {
 		e.mock.SetMax("dc1", 5)
 		e.stopped("a try", 2, "WaitingForJoin")
 	})
+}
+
+// The look that deletes the failed try does not write its status. The next try comes after the
+// whole time all the same.
+func TestJoin_FailureIsNotWritten(t *testing.T) {
+	for _, after := range []time.Duration{10 * time.Minute, time.Hour} {
+		t.Run(after.String(), func(t *testing.T) {
+			e := newEnv(t, "")
+			e.putGroup(2, map[string]any{"join": map[string]any{"max_failures": 2, "retry_after": after.String()}})
+			e.reconcile()
+			e.failJoins(false)
+			e.stopped("they failed", 0, "TooManyFailures")
+			e.advance(after)
+			e.stopped("a try", 1, "WaitingForJoin")
+			e.stopped("listed", 1, "WaitingForJoin")
+			e.failJoins(false)
+			e.backend.FailNext("UpdateObjectStatus", errors.New("the leader is gone"))
+			e.look()
+			e.stopped("it failed", 0, "TooManyFailures")
+			e.advance(after - time.Minute)
+			e.stopped("not yet", 0, "TooManyFailures")
+			e.advance(time.Minute)
+			e.stopped("the next", 1, "WaitingForJoin")
+		})
+	}
 }
 
 // A stopped group that is not short of its scale says when it may try again, so that the
