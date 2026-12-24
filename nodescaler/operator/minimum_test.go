@@ -80,3 +80,28 @@ func TestRepair_HeldDoesNotHoldTheScale(t *testing.T) {
 		t.Fatal("a node was repaired")
 	}
 }
+
+// The headroom covers a node that is removed first only when it is there at any time.
+func TestHeadroom_Windows(t *testing.T) {
+	window := func(fields map[string]any) map[string]any { return map[string]any{"w": fields} }
+	for _, tt := range []struct {
+		name string
+		spec map[string]any
+		want int64
+	}{
+		{"no window", map[string]any{"headroom_nodes": 2}, 2},
+		{"a window with less", map[string]any{"headroom_nodes": 2, "schedule": window(map[string]any{"headroom_nodes": 0})}, 0},
+		{"a window with more", map[string]any{"headroom_nodes": 1, "schedule": window(map[string]any{"headroom_nodes": 3})}, 1},
+		{"a window alone", map[string]any{"schedule": window(map[string]any{"headroom_nodes": 3})}, 0},
+		{"a window of a share", map[string]any{"replicas": 10, "headroom_percent": 20, "schedule": window(map[string]any{"headroom_percent": 10})}, 1},
+		{"a window with the minimum only", map[string]any{"headroom_nodes": 2, "schedule": window(map[string]any{"min": 3})}, 2},
+	} {
+		spec, err := decodeSpec(tt.spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := spec.headroomNodes(); got != tt.want {
+			t.Errorf("%s: %d, want %d", tt.name, got, tt.want)
+		}
+	}
+}

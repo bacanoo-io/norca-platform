@@ -119,6 +119,12 @@ When all nodes of a group are down, the operator repairs none of them
 (`RepairHeld`), but it makes the instance that the autoscaler asks for beside
 them when work waits.
 
+**A node at its age limit** is removed before its new node is there only when
+the provider refuses new instances and the headroom of the group covers it.
+Of `headroom_nodes` and `headroom_percent` the smallest value counts, that of
+the group or of a window of its `schedule`, whether the window is active or
+not.
+
 **The join of the nodes.** An instance whose node has not joined by
 `join.deadline` (15 minutes) is deleted, and so is one the provider reports
 as failed: both are join failures (events `JoinTimeout`, `InstanceFailed`).

@@ -73,6 +73,11 @@ type groupSpec struct {
 	// The spare capacity the autoscaler keeps in the group.
 	HeadroomNodes   int64   `json:"headroom_nodes"`
 	HeadroomPercent float64 `json:"headroom_percent"`
+	// Schedule are the windows, which can set another headroom while they are active.
+	Schedule map[string]struct {
+		HeadroomNodes   *int64   `json:"headroom_nodes"`
+		HeadroomPercent *float64 `json:"headroom_percent"`
+	} `json:"schedule"`
 
 	Node struct {
 		Meta       map[string]string `json:"meta"`
@@ -147,11 +152,21 @@ func (s *groupSpec) maxSurge() int {
 	return int(max(*s.Rolling.MaxSurge, 0))
 }
 
-// headroomNodes is the spare capacity the autoscaler keeps in the group, in
-// nodes: headroom_nodes, or headroom_percent of the scale rounded down,
-// whichever is more.
+// headroomNodes is the spare capacity the autoscaler keeps in the group at any
+// time, in nodes: headroom_nodes (nodes without work), or headroom_percent of
+// the scale rounded down, whichever is more. A window that sets less counts
+// also while it is not active: the operator does not read the times.
 func (s *groupSpec) headroomNodes() int64 {
-	return max(s.HeadroomNodes, int64(float64(s.replicas())*s.HeadroomPercent/100))
+	nodes, percent := s.HeadroomNodes, s.HeadroomPercent
+	for _, w := range s.Schedule {
+		if w.HeadroomNodes != nil {
+			nodes = min(nodes, *w.HeadroomNodes)
+		}
+		if w.HeadroomPercent != nil {
+			percent = min(percent, *w.HeadroomPercent)
+		}
+	}
+	return max(nodes, int64(float64(s.replicas())*percent/100))
 }
 
 // jitter is the share of the age limit by which a node may be replaced
