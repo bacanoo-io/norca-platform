@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	provider "github.com/bacanoo-io/norca-platform/provider/node"
@@ -19,13 +20,33 @@ import (
 // asking for instances (condition JoinFailing), because a template that does
 // not work would create and delete machines for ever; a node that joins ends
 // the row, and so does a new template (spec.node, the provider, its group)
-// or a raised join.resume_generation. A node still joining after
-// join.slow_after no longer counts as capacity (status.joining): the autoscaler
-// may ask for others for new work. It stays in status.nodes as slow.
+// or a raised join.resume_generation.
+//
+// What the nodes share can also be mended without a change of the group: an image under
+// its name, a network. So a stopped group tries one instance join.retry_after after the
+// last failure. When its node joins, the row of failures and the stop end; when it does
+// not, the time starts again. No instance is tried while another one has no node yet, so
+// there is one at most that may not join, and none while the repair makes a replacement of
+// its own (repair.go), which is a try as well. The time counts from the last request too:
+// a machine that is gone before its node joined is no failure, and is not followed by the
+// next one at once. status.join keeps both, so another operator goes on with it.
+//
+// A node still joining after join.slow_after no longer counts as capacity
+// (status.joining): the autoscaler may ask for others for new work. It stays in
+// status.nodes as slow.
 
 // CondJoinFailing is True when the group stopped asking for instances
 // because their nodes did not join.
 const CondJoinFailing = "JoinFailing"
+
+// The reasons of JoinFailing while it is True: no instance is asked for before the next
+// try, one still joins, and the next try waits only for the group to need an instance. The
+// autoscaler gives work to a group with RetryDue, and to none with another reason.
+const (
+	reasonTooManyFailures = "TooManyFailures"
+	reasonWaitingForJoin  = "WaitingForJoin"
+	reasonRetryDue        = "RetryDue"
+)
 
 // joinState is status.join: the join failures in a row, for which template
 // and resume generation they count, and the last one.
@@ -34,6 +55,12 @@ type joinState struct {
 	Revision    string
 	Resumed     int64
 	LastFailure string
+	// Since is when the last failure was seen, or the last instance asked for while the
+	// group was stopped, and Try the number of that request, 0 for none.
+	Since time.Time
+	Try   int64
+	// failedNow says that a node did not join in this look. It is not stored.
+	failedNow bool
 	// Deleted are the instances deleted here (failed or late) whose node
 	// registered: the node is purged once it is down (status.join.deleted).
 	Deleted []deletedInstance
@@ -57,6 +84,11 @@ func readJoinState(status map[string]any) joinState {
 		j.Resumed = int64(v)
 	}
 	j.LastFailure, _ = m["lastFailure"].(string)
+	since, _ := m["since"].(string)
+	j.Since, _ = time.Parse(time.RFC3339, since)
+	if v, ok := m["try"].(float64); ok {
+		j.Try = int64(v)
+	}
 	list, _ := m["deleted"].([]any)
 	for _, item := range list {
 		d, _ := item.(map[string]any)
@@ -77,6 +109,12 @@ func (j joinState) doc() map[string]any {
 	if j.LastFailure != "" {
 		doc["lastFailure"] = j.LastFailure
 	}
+	if !j.Since.IsZero() {
+		doc["since"] = j.Since.UTC().Format(time.RFC3339)
+	}
+	if j.Try > 0 {
+		doc["try"] = j.Try
+	}
 	if len(j.Deleted) > 0 {
 		list := make([]any, 0, len(j.Deleted))
 		for _, d := range j.Deleted {
@@ -85,6 +123,25 @@ func (j joinState) doc() map[string]any {
 		doc["deleted"] = list
 	}
 	return doc
+}
+
+// isStopped reports whether so many nodes in a row did not join that the group asks for no
+// instances but the tries.
+func (j joinState) isStopped(spec *groupSpec) bool { return j.Failures >= spec.maxFailures() }
+
+// nextTry is when a stopped group may try the next instance.
+func (j joinState) nextTry(spec *groupSpec) time.Time { return j.Since.Add(spec.joinRetryAfter()) }
+
+// isRetryDue reports whether a stopped group may try an instance: its time has come, and
+// each instance has a node.
+func (j joinState) isRetryDue(spec *groupSpec, o *observed, now time.Time) bool {
+	return !now.Before(j.nextTry(spec)) && !o.isJoining()
+}
+
+// isTryLost reports whether the listing of the provider did not show the last try in the
+// grace time. It is asked for again with the ID of its request, which makes no second one.
+func (j joinState) isTryLost(pend []*pendingRequest, now time.Time, grace time.Duration) bool {
+	return slices.ContainsFunc(pend, func(p *pendingRequest) bool { return p.Number == j.Try && p.overdue(now, grace) })
 }
 
 // deletedNames are the instances of j.Deleted, for matchNodes: their nodes
@@ -187,6 +244,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 			}
 			j.Failures++
 			j.LastFailure = failure
+			j.Since, j.failedNow = now, true
 			// The node of an instance deleted here was not purged before: Once the instance was gone, the
 			// node was a stray: ForeignNode (and made ineligible) while it
 			// still looked ready, then NodeWithoutInstance, down for good.
@@ -204,7 +262,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 		switch {
 		case hasNode && !prev[inst.ID].joined:
 			// A node joined: the row of failures ends.
-			j.Failures, j.LastFailure = 0, ""
+			j.Failures, j.LastFailure, j.Since, j.Try, j.failedNow = 0, "", time.Time{}, 0, false
 			r.event(ctx, obj, api.ObjectEventTypeNormal, "NodeJoined",
 				fmt.Sprintf("node %s of instance %s joined", node.ID, inst.ID))
 		case !hasNode && (inst.State == provider.StateCreating || inst.State == provider.StateRunning) &&
@@ -217,16 +275,40 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 		}
 	}
 	o.instances = kept
+	if j.isStopped(spec) {
+		// A try whose status was not written is noted when it is listed.
+		for _, inst := range o.instances {
+			n, _ := r.requestNumber(obj.Name, inst.RequestID)
+			if _, hasNode := o.nodeOf[instanceKey(inst)]; !hasNode && isLive(inst) && n > j.Try {
+				j.Since, j.Try = now, n
+			}
+		}
+	}
 	return j
 }
 
-// joinCondition is the condition JoinFailing of the join state.
-func joinCondition(j joinState, max int) condition {
-	if j.Failures >= max {
-		return condition{Type: CondJoinFailing, Status: "True", Reason: "TooManyFailures",
-			Message: fmt.Sprintf("%d nodes in a row did not join, no instance is asked for until the template changes or join.resume_generation is raised; last: %s",
-				j.Failures, j.LastFailure)}
+// joinCondition is the condition JoinFailing of the join state. isRepairing says that the
+// repair makes the next instance.
+func joinCondition(j joinState, spec *groupSpec, o *observed, isRepairing bool, now time.Time) condition {
+	if !j.isStopped(spec) {
+		return condition{Type: CondJoinFailing, Status: "False", Reason: "Joining",
+			Message: fmt.Sprintf("%d join failures in a row of %d allowed", j.Failures, spec.maxFailures())}
 	}
-	return condition{Type: CondJoinFailing, Status: "False", Reason: "Joining",
-		Message: fmt.Sprintf("%d join failures in a row of %d allowed", j.Failures, max)}
+	c := condition{Type: CondJoinFailing, Status: "True", Reason: reasonTooManyFailures}
+	var then string
+	switch {
+	case isRepairing:
+		then = "the only instances asked for are the replacements of nodes that are down (" + CondRepairHeld + ")"
+	case o.isJoining():
+		c.Reason = reasonWaitingForJoin
+		then = "no other instance is asked for until those that are there have joined or failed"
+	case now.Before(j.nextTry(spec)):
+		then = "no instance is asked for until " + j.nextTry(spec).UTC().Format(time.RFC3339) +
+			" (join.retry_after), when one is tried, or until the template changes or join.resume_generation is raised"
+	default:
+		c.Reason = reasonRetryDue
+		then = "one instance is tried as soon as the group needs one"
+	}
+	c.Message = fmt.Sprintf("%d nodes in a row did not join: %s; last: %s", j.Failures, then, j.LastFailure)
+	return c
 }

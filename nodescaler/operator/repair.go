@@ -31,6 +31,9 @@ import (
 // which is deleted then, so there is never more than one such machine. A node counts as
 // down until its replacement is ready. spec.replicas stays as it is.
 //
+// While JoinFailing stops the group from asking for instances, the first replacement waits
+// for the next try of the group (join.retry_after) and is that try.
+//
 // Until then a replacement that does not join is kept: what cut the others off can keep
 // it away too, and it joins with them. It has join.deadline again when the others are
 // back. It is no join failure, as it says nothing of the template. JoinFailing, which
@@ -55,7 +58,8 @@ const (
 	// defaultRepairAfter is how long a node is down before its instance is
 	// replaced: longer than a reboot and than the deadline of a join.
 	defaultRepairAfter = 15 * time.Minute
-	// defaultRetryAfter is the time from a replacement that failed to the next one.
+	// defaultRetryAfter is the time from a replacement that failed to the next one, and from
+	// a node that did not join to the next try of a group that stopped (join.go).
 	defaultRetryAfter = time.Hour
 )
 
@@ -293,7 +297,7 @@ func (r *Reconciler) repairDown(ctx context.Context, obj *api.CustomObject, clie
 		return res
 	case len(due) == 0:
 		return notHeld
-	case !isDecided || js.Failures >= spec.maxFailures():
+	case !isDecided || js.isStopped(spec) && !js.isRetryDue(spec, o, now):
 		res.cond.Reason = reasonNotReplaced
 		res.cond.Message = what + ": they are not repaired while no instance is asked for"
 		return res
@@ -314,6 +318,7 @@ func (r *Reconciler) repairDown(ctx context.Context, obj *api.CustomObject, clie
 		if r.replaceDown(ctx, obj, client, group, o, js, inst, now) {
 			res.cond.Reason = reasonTooManyDown
 			res.cond.Message = what + ": they are replaced one at a time, the next one when the last replacement is ready"
+			res.tries = 1
 			return res
 		}
 	}

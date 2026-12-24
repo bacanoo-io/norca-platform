@@ -4,6 +4,10 @@
 package operator
 
 import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -204,5 +208,261 @@ func TestJoin_FailedInstanceIsDeleted(t *testing.T) {
 	}
 	if st := e.status(); joinFailures(st) != 1 {
 		t.Fatalf("join: %+v", st["join"])
+	}
+}
+
+// failJoins lets the instances without a node fail: the provider reports them as failed, or
+// their nodes do not join in time.
+func (e *env) failJoins(isRefused bool) {
+	if !isRefused {
+		e.advance(16 * time.Minute)
+		return
+	}
+	nodes := e.nodeIDs()
+	for _, inst := range e.instances() {
+		if !slices.Contains(nodes, "node-"+inst.Name) {
+			e.mock.Fail("dc1", inst.ID, "Quota", "no room")
+		}
+	}
+}
+
+// stopped looks at the group and checks its instances and why it is stopped.
+func (e *env) stopped(when string, instances int, reason string) {
+	e.t.Helper()
+	e.reconcile()
+	c := conditionOf(e.status(), CondJoinFailing)
+	if n := len(e.instances()); n != instances || c["status"] != "True" || c["reason"] != reason {
+		e.t.Fatalf("%s: %d instances, want %d; JoinFailing %+v, want %s", when, n, instances, c, reason)
+	}
+}
+
+// A group that stopped because its nodes did not join tries one instance join.retry_after
+// after the last failure, as often as it takes, also with a new operator. The third one
+// joins, and the group gets the rest of its scale.
+func TestJoin_TriesOneAgain(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		join map[string]any
+		want time.Duration
+	}{
+		{"the shortest", map[string]any{"retry_after": "10m"}, 10 * time.Minute},
+		{"not set", nil, time.Hour},
+		{"a day", map[string]any{"retry_after": "24h"}, 24 * time.Hour},
+		{"a day as 1d", map[string]any{"retry_after": "1d"}, 24 * time.Hour},
+	} {
+		for _, isRefused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/the provider fails them %t", tt.name, isRefused), func(t *testing.T) {
+				e := newEnv(t, "")
+				extra := map[string]any{"join": map[string]any{"max_failures": 2}}
+				maps.Copy(extra["join"].(map[string]any), tt.join)
+				e.putGroup(4, extra)
+				e.reconcile()
+				for i := range 3 {
+					e.failJoins(isRefused)
+					e.stopped("they failed", 0, "TooManyFailures")
+					if got := e.eventCount(CondJoinFailing); got != i+1 {
+						t.Fatalf("JoinFailing events: %d, want %d", got, i+1)
+					}
+					next := e.now.Add(tt.want).Format(time.RFC3339)
+					if msg, _ := conditionOf(e.status(), CondJoinFailing)["message"].(string); !strings.Contains(msg, next) {
+						t.Fatalf("the condition does not name %s: %s", next, msg)
+					}
+					e.r = e.newReconciler()
+					e.advance(tt.want - time.Minute)
+					e.stopped("not yet", 0, "TooManyFailures")
+					if d := e.reconcile(); d != time.Minute {
+						t.Fatalf("the next look is in %s", d)
+					}
+					e.advance(time.Minute)
+					e.stopped("a try", 1, "WaitingForJoin")
+					e.r = e.newReconciler()
+					e.advance(4 * time.Minute)
+					e.stopped("one only", 1, "WaitingForJoin")
+					if got := e.eventCount("JoinRetried"); got != i+1 {
+						t.Fatalf("JoinRetried events: %d, want %d", got, i+1)
+					}
+				}
+				e.joinNew()
+				e.reconcile()
+				st := e.status()
+				if c := conditionOf(st, CondJoinFailing); c["status"] != "False" || joinFailures(st) != 0 || len(e.instances()) != 4 {
+					t.Fatalf("after the join: %d instances, %+v, %+v", len(e.instances()), c, st["join"])
+				}
+			})
+		}
+	}
+}
+
+// No instance is tried while another one still joins, however long that takes.
+func TestJoin_NoTryBesideAnother(t *testing.T) {
+	e := newEnv(t, "")
+	extra := map[string]any{"join": map[string]any{"max_failures": 1, "retry_after": "10m", "deadline": "2h"}}
+	e.putGroup(2, extra)
+	e.reconcile()
+	e.mock.Fail("dc1", e.instances()[0].ID, "Quota", "no room")
+	e.stopped("one failed", 1, "WaitingForJoin")
+	e.advance(time.Hour)
+	e.stopped("the other one still joins", 1, "WaitingForJoin")
+	e.advance(time.Hour + time.Minute)
+	e.stopped("it failed too", 0, "TooManyFailures")
+	e.advance(10 * time.Minute)
+	e.stopped("a try", 1, "WaitingForJoin")
+}
+
+// A try whose machine is gone before its node joined is followed by the next one after
+// join.retry_after, not at once.
+func TestJoin_TryIsGone(t *testing.T) {
+	e := newEnv(t, "")
+	e.putGroup(2, map[string]any{"join": map[string]any{"max_failures": 2}})
+	e.reconcile()
+	e.failJoins(false)
+	e.stopped("they failed", 0, "TooManyFailures")
+	e.advance(time.Hour)
+	e.stopped("a try", 1, "WaitingForJoin")
+	e.stopped("listed", 1, "WaitingForJoin")
+	if err := e.mock.Delete(t.Context(), "dc1", e.instances()[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	e.stopped("it is gone", 0, "TooManyFailures")
+	e.advance(59 * time.Minute)
+	e.stopped("not yet", 0, "TooManyFailures")
+	e.advance(time.Minute)
+	e.stopped("the next", 1, "WaitingForJoin")
+}
+
+// A try makes one instance, also when its status is not written or the listing of the
+// provider does not show it.
+func TestJoin_TryIsMadeOnce(t *testing.T) {
+	stoppedEnv := func(t *testing.T) *env {
+		e := newEnv(t, "")
+		e.putGroup(3, map[string]any{"join": map[string]any{"max_failures": 2}})
+		e.reconcile()
+		e.failJoins(false)
+		e.stopped("they failed", 0, "TooManyFailures")
+		e.advance(time.Hour)
+		return e
+	}
+	t.Run("the write of the status is lost", func(t *testing.T) {
+		e := stoppedEnv(t)
+		status := e.status()
+		e.stopped("a try", 1, "WaitingForJoin")
+		e.setStatus(status)
+		e.stopped("again", 1, "WaitingForJoin")
+		if got := e.lag.asked(); len(got) != 2 {
+			t.Fatalf("requests %v", got)
+		}
+		// Its time counts all the same.
+		if err := e.mock.Delete(t.Context(), "dc1", e.instances()[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.advance(59 * time.Minute)
+		e.stopped("it is gone", 0, "TooManyFailures")
+		e.advance(time.Minute)
+		e.stopped("the next", 1, "WaitingForJoin")
+	})
+	t.Run("it is not listed", func(t *testing.T) {
+		e := stoppedEnv(t)
+		e.lag.hide(hideAll)
+		e.stopped("a try", 1, "WaitingForJoin")
+		for range 5 {
+			e.advance(3 * time.Minute)
+			e.stopped("not listed", 1, "WaitingForJoin")
+		}
+		if got := slices.Compact(e.lag.asked()); len(got) != 2 {
+			t.Fatalf("requests %v", got)
+		}
+		e.lag.hide(nil)
+		e.advance(time.Minute)
+		e.stopped("listed, and too late", 0, "TooManyFailures")
+	})
+	t.Run("the provider refuses it", func(t *testing.T) {
+		extra := map[string]any{"join": map[string]any{"max_failures": 2}}
+		e := repairEnv(t, 1, extra)
+		e.putGroup(3, extra)
+		e.reconcile()
+		e.failJoins(false)
+		e.stopped("they failed", 1, "TooManyFailures")
+		e.advance(time.Hour)
+		e.mock.SetMax("dc1", 1)
+		for range 3 {
+			e.stopped("refused", 1, "RetryDue")
+			e.advance(time.Minute)
+		}
+		if c := conditionOf(e.status(), CondProvisioned); c["reason"] != "Quota" {
+			t.Fatalf("Provisioned: %+v", c)
+		}
+		e.mock.SetMax("dc1", 5)
+		e.stopped("a try", 2, "WaitingForJoin")
+	})
+}
+
+// A stopped group that is not short of its scale says when it may try again, so that the
+// autoscaler can raise it. Then it asks for one instance.
+func TestJoin_TryWhenTheScaleIsRaised(t *testing.T) {
+	e := repairEnv(t, 2, map[string]any{"join": map[string]any{"max_failures": 1}})
+	e.putGroup(3, map[string]any{"join": map[string]any{"max_failures": 1}})
+	e.reconcile()
+	e.failJoins(false)
+	e.stopped("it failed", 2, "TooManyFailures")
+	e.putGroup(2, map[string]any{"join": map[string]any{"max_failures": 1}})
+	e.advance(30 * time.Minute)
+	e.stopped("not short", 2, "TooManyFailures")
+	e.advance(30 * time.Minute)
+	e.stopped("may try again", 2, "RetryDue")
+	e.advance(5 * time.Hour)
+	e.stopped("nothing is needed", 2, "RetryDue")
+	e.putGroup(5, map[string]any{"join": map[string]any{"max_failures": 1}})
+	e.stopped("raised", 3, "WaitingForJoin")
+	e.joinNew()
+	e.reconcile()
+	if n := len(e.instances()); n != 5 {
+		t.Fatalf("instances after the join: %d", n)
+	}
+}
+
+// The group and the repair have one instance on trial between them, not one each: while the
+// repair has a replacement of its own the group tries none, and the first replacement in a
+// stopped group waits for the time of a try.
+func TestJoin_TriesAndRepair(t *testing.T) {
+	extra := map[string]any{"join": map[string]any{"max_failures": 1, "retry_after": "10m"}}
+	e := repairEnv(t, 3, extra)
+	nodes := e.nodeIDs()
+	e.putGroup(5, extra)
+	e.reconcile()
+	e.failJoins(false)
+	e.stopped("two did not join", 3, "TooManyFailures")
+
+	// All nodes go down for long. The replacement of one is the next try.
+	for _, id := range nodes {
+		e.nodes.downSince(id, e.now.Add(-time.Hour))
+	}
+	e.repairs("stopped", 0, reasonNotReplaced)
+	e.advance(10 * time.Minute)
+	e.repairs("the first replacement", 1, reasonTooManyDown)
+	e.stopped("no other one", 3, "TooManyFailures")
+	made := lastRequest(e.status())
+
+	// It fails. The next one is made after repair.retry_after, an hour: join.retry_after does
+	// not count.
+	e.advance(16 * time.Minute)
+	e.repairs("it failed", 1, reasonReplacementFailed)
+	for range 5 {
+		e.advance(11 * time.Minute)
+		e.repairs("no try of the group", 1, reasonReplacementFailed)
+	}
+	if got := lastRequest(e.status()); got != made {
+		t.Fatalf("request %d after %d", got, made)
+	}
+	e.advance(6 * time.Minute)
+	e.repairs("the next replacement", 1, reasonTooManyDown)
+	if got := lastRequest(e.status()); got != made+1 || len(e.instances()) != 3 {
+		t.Fatalf("request %d after %d, %d instances", got, made, len(e.instances()))
+	}
+
+	// It joins: the group gets the rest of its scale, and the next node is replaced.
+	e.joinNew()
+	e.repairs("it joined", 2, reasonTooManyDown)
+	if c := conditionOf(e.status(), CondJoinFailing); c["status"] != "False" {
+		t.Fatalf("JoinFailing: %+v", c)
 	}
 }

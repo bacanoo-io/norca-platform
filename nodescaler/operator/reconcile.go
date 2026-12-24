@@ -241,6 +241,14 @@ func (o *observed) counts() (ready, joining, failed, live int64) {
 	return ready, joining, failed, live
 }
 
+// isJoining reports whether an instance has no node yet, also a slow one.
+func (o *observed) isJoining() bool {
+	return o.pending > 0 || slices.ContainsFunc(o.instances, func(inst provider.Instance) bool {
+		_, hasNode := o.nodeOf[instanceKey(inst)]
+		return isLive(inst) && !hasNode
+	})
+}
+
 // Reconcile implements controller.Reconciler.
 func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (time.Duration, error) {
 	obj, err := r.Objects.ReadObject(ctx, NodeGroupKind, key.Namespace, key.Name)
@@ -373,9 +381,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 		r.event(ctx, obj, api.ObjectEventTypeWarning, CondRepairHeld, c.Message)
 	}
 	r.purgeDeleted(ctx, obj, &js, now)
-	failing := js.Failures >= spec.maxFailures()
-	if failing && readJoinState(prevStatus).Failures < spec.maxFailures() {
-		r.event(ctx, obj, api.ObjectEventTypeWarning, CondJoinFailing, joinCondition(js, spec.maxFailures()).Message)
+	failing := js.isStopped(spec)
+	isRepairing := repaired.last != nil
+	if failing && (js.failedNow || !readJoinState(prevStatus).isStopped(spec)) {
+		r.event(ctx, obj, api.ObjectEventTypeWarning, CondJoinFailing, joinCondition(js, spec, o, isRepairing, now).Message)
 	}
 
 	// Replace the outdated nodes; the old node of a replacement that surges
@@ -394,8 +403,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	var indexes []int
 	missing := want - live - repaired.open
 	if failing {
-		// Only a node that is down is still replaced (repair.go).
-		missing = min(missing, repaired.tries)
+		// Only a node that is down is still replaced (repair.go), and one instance is
+		// tried from time to time (join.go).
+		tries := repaired.tries
+		if !isRepairing && (js.isRetryDue(spec, o, now) || js.isTryLost(pend, now, r.cfg.ListGrace)) {
+			tries = 1
+		}
+		missing = min(missing, tries)
 	}
 	for i := 1; int64(i) <= missing; i++ {
 		indexes = append(indexes, i)
@@ -436,7 +450,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	}
 	if failing && want > live {
 		provisioned = condition{Type: CondProvisioned, Status: "False", Reason: CondJoinFailing,
-			Message: fmt.Sprintf("%d instances for a scale of %d; none is asked for while the nodes do not join", live, want)}
+			Message: fmt.Sprintf("%d instances for a scale of %d; while the nodes do not join, only single ones are asked for, see %s",
+				live, want, CondJoinFailing)}
 	}
 	if repaired.open > 0 {
 		provisioned.Message += "; none is asked for in the place of the replacement that failed (" + CondRepairHeld + ")"
@@ -478,6 +493,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 				o.retiring = roll.state.retiring()
 			} else {
 				requested = true
+				if failing && seq != js.Try {
+					js.Since, js.Try = now, seq
+					if !isRepairing {
+						r.event(ctx, obj, api.ObjectEventTypeNormal, "JoinRetried", fmt.Sprintf(
+							"%d nodes in a row did not join; one instance is tried (request %s)", js.Failures, reqID))
+					}
+				}
 				// The addresses of the new instances, before their nodes
 				// join: the endpoint waits for them.
 				r.recordSeen(ctx, obj.Name, created)
@@ -570,7 +592,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 		setCondition(status, netCond, now)
 		setCondition(status, repaired.cond, now)
 		repaired.last.put(status)
-		setCondition(status, joinCondition(js, spec.maxFailures()), now)
+		setCondition(status, joinCondition(js, spec, o, isRepairing, now), now)
 		status["observedGeneration"] = obj.Generation
 		status[supportsKey] = supported()
 		setCondition(status, condition{Type: CondProviderAvailable, Status: "True", Reason: "Available"}, now)
@@ -588,7 +610,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	case joining > 0 || len(o.slow) > 0 || notAsked:
 		requeue = r.cfg.JoinCheck
 	}
-	for _, d := range []time.Duration{down.requeue, roll.requeue, repaired.next} {
+	var nextTry time.Duration
+	if failing && !isRepairing {
+		nextTry = js.nextTry(spec).Sub(now)
+	}
+	for _, d := range []time.Duration{down.requeue, roll.requeue, repaired.next, nextTry} {
 		if d > 0 && (requeue == 0 || d < requeue) {
 			requeue = d
 		}
@@ -830,11 +856,11 @@ func (r *Reconciler) requestID(group string, seq int64) string {
 // answers with the instances of the first request. When the number was
 // written and the instances are not listed yet, the request is in
 // status.pendingRequests and its instances count as live (pending.go). status.repair
-// names a request too, whose instances can be deleted by now: a replacement is known by a
-// number above that one.
+// and status.join name requests too, whose instances can be deleted by now: a
+// replacement is known by a number above the one in status.repair.
 func (r *Reconciler) nextRequest(obj *api.CustomObject, instances []provider.Instance) int64 {
 	status := normalize(obj.Status)
-	last := lastRequest(status)
+	last := max(lastRequest(status), readJoinState(status).Try)
 	if repaired := readLastRepair(status); repaired != nil {
 		last = max(last, repaired.Request)
 	}

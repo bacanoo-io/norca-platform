@@ -90,6 +90,8 @@ type groupSpec struct {
 		SlowAfter        string `json:"slow_after"`
 		MaxFailures      int    `json:"max_failures"`
 		ResumeGeneration int64  `json:"resume_generation"`
+		// RetryAfter is the time from the last failure of a stopped group to the next try.
+		RetryAfter string `json:"retry_after"`
 		// KeyStore is where the nodes of the group keep their keys, over
 		// the key store of the operator: file, tpm or auto.
 		KeyStore string `json:"key_store"`
@@ -276,6 +278,12 @@ func (s *groupSpec) maxFailures() int {
 		return s.Join.MaxFailures
 	}
 	return 3
+}
+
+// joinRetryAfter is the time from the last join failure of a group that stopped asking for
+// instances to the next one that is tried (join.retry_after, 1 hour by default).
+func (s *groupSpec) joinRetryAfter() time.Duration {
+	return durationOr(s.Join.RetryAfter, defaultRetryAfter)
 }
 
 // templateRevision identifies the template of a machine: the provider, its
