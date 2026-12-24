@@ -53,9 +53,12 @@ type fakeNodes struct {
 	// the nodes they were asked for.
 	plans           bool
 	noPlace, unread map[string]bool
-	unchecked       int
-	planErr         error
-	asked           []string
+	// waiting is the failed work of a node that waits for its reschedule delay. The
+	// plan of the servers has it, and Detail has not.
+	waiting   map[string][]NodeAlloc
+	unchecked int
+	planErr   error
+	asked     []string
 	// places is how many allocations of a job the other nodes take: the servers
 	// give them to the work of the nodes that go first.
 	places map[string]int
@@ -102,7 +105,7 @@ func (f *fakeNodes) DrainPlan(_ context.Context, id string) (*DrainPlan, error) 
 			}
 		}
 	}
-	for _, a := range f.detail(id).Allocs {
+	for _, a := range slices.Concat(f.detail(id).Allocs, f.waiting[id]) {
 		if left, ok := places[a.JobID]; ok {
 			if places[a.JobID]--; left > 0 {
 				continue

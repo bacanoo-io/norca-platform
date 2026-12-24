@@ -313,7 +313,9 @@ func (r *Reconciler) scaleDown(ctx context.Context, obj *api.CustomObject, clien
 }
 
 // chooseNode picks the node that goes, or says why none may. With a list that counts
-// only its nodes may. A node whose replacement left work on it (ro) may not. The servers
+// only its nodes may. A node whose replacement left work on it (ro) may not. With the
+// selector empty only nodes on which nothing runs may, and the servers are asked for these
+// too: work that failed and waits for its reschedule delay may come back there. The servers
 // are asked for at most maxPlans nodes; the next try (vetoes) goes on after these. An
 // error is of the question for the node that is returned with it.
 func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observed, ro *rollout, list scaleDownList,
@@ -368,9 +370,6 @@ func (r *Reconciler) chooseNode(ctx context.Context, spec *groupSpec, o *observe
 		}
 		return 0
 	})
-	if spec.selector() == selectorEmpty && len(cands) > 0 {
-		return &cands[0].inst, cands[0].node, "", nil
-	}
 	if n := len(cands); n > maxPlans {
 		first := vetoes * maxPlans % n
 		cands = slices.Concat(cands[first:], cands[:first])

@@ -134,3 +134,45 @@ func TestScaleDown_EmptySelectorIgnoresTheList(t *testing.T) {
 		t.Fatalf("ineligible: %v", got)
 	}
 }
+
+// A node on which nothing runs has work all the same when an allocation failed there and
+// waits for its reschedule delay. The servers say so. Without another place for it the
+// node stays, and the next empty one goes.
+func TestScaleDown_EmptySelectorAsksForWaitingWork(t *testing.T) {
+	extra := map[string]any{"policy": map[string]any{"scale_down": map[string]any{"selector": "empty"}}}
+	for _, tc := range []struct {
+		name    string
+		noPlace bool
+		others  bool // the other nodes are empty too
+		chosen  int  // -1 when none may go
+	}{
+		{name: "no other place", noPlace: true, others: true, chosen: 1},
+		{name: "no other place, the others work", noPlace: true, chosen: -1},
+		{name: "another place", others: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, insts := grown(t, 3, extra)
+			id := func(i int) string { return "node-" + insts[i].Name }
+			e.nodes.plans, e.nodes.noPlace = true, map[string]bool{"web": tc.noPlace}
+			e.nodes.waiting = map[string][]NodeAlloc{id(0): allocs("web", 1)}
+			if !tc.others {
+				for i := 1; i < 3; i++ {
+					e.nodes.setDetail(id(i), NodeDetail{Ready: true, Eligible: true, Allocs: allocs("db", 1)})
+				}
+			}
+			e.putGroup(2, extra)
+			e.reconcile()
+			m := removalOf(e.status())
+			if tc.chosen < 0 {
+				e.blockedWith(CondScaleDownBlocked, id(0)[len("node-"):], "web-a")
+				if m != nil || !e.eligible(id(0)) {
+					t.Fatalf("removal: %+v", m)
+				}
+				return
+			}
+			if m == nil || m["node"] != id(tc.chosen) {
+				t.Fatalf("removal: %+v, want %s", m, id(tc.chosen))
+			}
+		})
+	}
+}

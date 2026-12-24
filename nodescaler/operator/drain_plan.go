@@ -24,7 +24,8 @@ import (
 //   - A scale down asks for the nodes in the order of its choice, and drains the
 //     first one whose work has another place. The list of the autoscaler
 //     (scaledown_list.go) is made with the same checks; the question is a second look
-//     at it.
+//     at it. A node on which nothing runs is asked for too: only the servers know the
+//     failed work that waits for its reschedule delay and needs a place.
 //   - A replacement with a new node first asks when the new node is ready, since that
 //     one may be the place. Without another place the old node is given back, remembered
 //     and asked for again later (rollout_left.go). At its hard limit a node is drained
