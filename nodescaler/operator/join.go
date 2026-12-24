@@ -213,6 +213,9 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 		// instances are still to be purged.
 		j = joinState{Revision: rev, Resumed: spec.Join.ResumeGeneration, Deleted: j.Deleted}
 	}
+	if j.Since.After(now) {
+		j.Since = now // another operator wrote it, whose clock was ahead
+	}
 	prev := previousRecords(status)
 	deadline, slowAfter := spec.joinDeadline(), spec.slowAfter()
 	o.slow = map[string]bool{}

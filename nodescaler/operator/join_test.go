@@ -449,6 +449,38 @@ func TestJoin_FailureIsNotWritten(t *testing.T) {
 	}
 }
 
+// The time of the last failure was written with a clock that was a month ahead. The next try
+// comes after one interval from now at most, and so does the next replacement of the repair.
+func TestJoin_ClockWasAhead(t *testing.T) {
+	const month = 30 * 24 * time.Hour
+	e := newEnv(t, "")
+	e.putGroup(2, map[string]any{"join": map[string]any{"max_failures": 2}})
+	e.reconcile()
+	e.advance(month)
+	e.stopped("they failed", 0, "TooManyFailures")
+	e.advance(-month + 16*time.Minute)
+	e.stopped("the clock is right", 0, "TooManyFailures")
+	e.advance(59 * time.Minute)
+	e.stopped("not yet", 0, "TooManyFailures")
+	e.advance(time.Minute)
+	e.stopped("a try", 1, "WaitingForJoin")
+
+	e = repairEnv(t, 3, nil)
+	e.down(e.nodeIDs()...)
+	e.advance(16 * time.Minute)
+	e.repairs("the first", 1, reasonTooManyDown)
+	made := lastRequest(e.status())
+	e.advance(month)
+	e.repairs("it failed", 1, reasonReplacementFailed)
+	e.advance(-month + 16*time.Minute)
+	e.repairs("the clock is right", 1, reasonReplacementFailed)
+	e.advance(time.Hour)
+	e.repairs("the next", 1, reasonTooManyDown)
+	if got := lastRequest(e.status()); got != made+1 {
+		t.Fatalf("request %d after %d", got, made)
+	}
+}
+
 // A stopped group that is not short of its scale says when it may try again, so that the
 // autoscaler can raise it. Then it asks for one instance.
 func TestJoin_TryWhenTheScaleIsRaised(t *testing.T) {

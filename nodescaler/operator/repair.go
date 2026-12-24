@@ -240,7 +240,7 @@ func (r *Reconciler) repairDown(ctx context.Context, obj *api.CustomObject, clie
 		last = nil
 	case state == replacementComing:
 		last.Failed = time.Time{}
-	case last.Failed.IsZero():
+	case last.Failed.IsZero(), last.Failed.After(now): // written with a clock that was ahead
 		last.Failed = now
 	}
 	isReplacement := func(inst provider.Instance) bool {
