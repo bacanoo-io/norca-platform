@@ -366,16 +366,42 @@ func TestJoin_TryIsMadeOnce(t *testing.T) {
 		e := stoppedEnv(t)
 		e.lag.hide(hideAll)
 		e.stopped("a try", 1, "WaitingForJoin")
-		for range 5 {
+		e.stopped("not listed yet", 1, "WaitingForJoin")
+		for range 19 {
 			e.advance(3 * time.Minute)
-			e.stopped("not listed", 1, "WaitingForJoin")
+			e.stopped("not listed", 1, "TooManyFailures")
 		}
-		if got := slices.Compact(e.lag.asked()); len(got) != 2 {
+		if got := e.lag.asked(); len(got) != 2 {
+			t.Fatalf("requests %v", got)
+		}
+		e.advance(3 * time.Minute)
+		e.stopped("the same one again", 1, "WaitingForJoin")
+		if got := e.lag.asked(); len(got) != 3 || got[1] != got[2] {
 			t.Fatalf("requests %v", got)
 		}
 		e.lag.hide(nil)
-		e.advance(time.Minute)
 		e.stopped("listed, and too late", 0, "TooManyFailures")
+	})
+	t.Run("it is gone before it is listed", func(t *testing.T) {
+		e := stoppedEnv(t)
+		e.lag.hide(hideAll)
+		e.stopped("a try", 1, "WaitingForJoin")
+		if err := e.mock.Delete(t.Context(), "dc1", e.instances()[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		e.stopped("not listed", 0, "WaitingForJoin")
+		e.lag.hide(nil)
+		for range 19 {
+			e.advance(3 * time.Minute)
+			e.reconcile()
+			if n := len(e.instances()); n != 0 {
+				t.Fatalf("%d instances", n)
+			}
+		}
+		for range 2 { // the time starts anew with the machine that the same request makes
+			e.advance(3 * time.Minute)
+			e.stopped("the next", 1, "WaitingForJoin")
+		}
 	})
 	t.Run("the provider refuses it", func(t *testing.T) {
 		extra := map[string]any{"join": map[string]any{"max_failures": 2}}

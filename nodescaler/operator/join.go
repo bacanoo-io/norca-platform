@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	provider "github.com/bacanoo-io/norca-platform/provider/node"
@@ -133,15 +132,11 @@ func (j joinState) isStopped(spec *groupSpec) bool { return j.Failures >= spec.m
 func (j joinState) nextTry(spec *groupSpec) time.Time { return j.Since.Add(spec.joinRetryAfter()) }
 
 // isRetryDue reports whether a stopped group may try an instance: its time has come, and
-// each instance has a node.
+// each instance has a node. A try that the listing of the provider did not show in the grace
+// time holds nothing up. It is asked for again at the time of the next one, with the ID of its
+// request: a provider that has none of it left makes a new machine.
 func (j joinState) isRetryDue(spec *groupSpec, o *observed, now time.Time) bool {
 	return !now.Before(j.nextTry(spec)) && !o.isJoining()
-}
-
-// isTryLost reports whether the listing of the provider did not show the last try in the
-// grace time. It is asked for again with the ID of its request, which makes no second one.
-func (j joinState) isTryLost(pend []*pendingRequest, now time.Time, grace time.Duration) bool {
-	return slices.ContainsFunc(pend, func(p *pendingRequest) bool { return p.Number == j.Try && p.overdue(now, grace) })
 }
 
 // deletedNames are the instances of j.Deleted, for matchNodes: their nodes

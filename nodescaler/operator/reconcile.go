@@ -402,11 +402,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	// first ones of a new request.
 	var indexes []int
 	missing := want - live - repaired.open
+	isShort := missing > 0
 	if failing {
 		// Only a node that is down is still replaced (repair.go), and one instance is
 		// tried from time to time (join.go).
 		tries := repaired.tries
-		if !isRepairing && (js.isRetryDue(spec, o, now) || js.isTryLost(pend, now, r.cfg.ListGrace)) {
+		if !isRepairing && js.isRetryDue(spec, o, now) {
 			tries = 1
 		}
 		missing = min(missing, tries)
@@ -439,7 +440,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 			again, seq = p, p.Number
 			indexes = unlisted[:min(int64(len(unlisted)), missing)]
 		}
-	} else {
+	} else if !isShort {
 		pend = slices.DeleteFunc(pend, func(p *pendingRequest) bool { return p.overdue(now, r.cfg.ListGrace) })
 	}
 	provisioned := condition{Type: CondProvisioned, Status: "True", Reason: "Requested",
@@ -493,8 +494,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 				o.retiring = roll.state.retiring()
 			} else {
 				requested = true
-				if failing && seq != js.Try {
-					js.Since, js.Try = now, seq
+				if failing {
+					js.Since, js.Try = now, max(js.Try, seq)
 					if !isRepairing {
 						r.event(ctx, obj, api.ObjectEventTypeNormal, "JoinRetried", fmt.Sprintf(
 							"%d nodes in a row did not join; one instance is tried (request %s)", js.Failures, reqID))
