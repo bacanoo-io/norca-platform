@@ -151,7 +151,8 @@ repair has no replacement of its own on the way. The condition names the time,
 which stands in `status.join`, so a new operator neither shortens nor loses it. A
 node that joins (`NodeJoined`) ends the row, and the group asks for the rest. When
 the time is over and the group is not short of its scale, the reason is
-`RetryDue`: the autoscaler may give the group work again. A node still joining after `join.slow_after`
+`RetryDue`: an instance is tried as soon as the scale is raised. The autoscaler lowers
+the scale of a stopped group again when nothing needs the nodes. A node still joining after `join.slow_after`
 (5 minutes) no longer counts in `joining` (`JoinSlow`): the autoscaler asks for
 no other one for the same work, but may for new work.
 

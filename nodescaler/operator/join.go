@@ -39,8 +39,7 @@ import (
 const CondJoinFailing = "JoinFailing"
 
 // The reasons of JoinFailing while it is True: no instance is asked for before the next
-// try, one still joins, and the next try waits only for the group to need an instance. The
-// autoscaler gives work to a group with RetryDue, and to none with another reason.
+// try, one still joins, and the next try waits only for the group to need an instance.
 const (
 	reasonTooManyFailures = "TooManyFailures"
 	reasonWaitingForJoin  = "WaitingForJoin"
