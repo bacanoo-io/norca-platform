@@ -121,9 +121,14 @@ at least two, are down, one node is replaced, and the next one only when the
 replacement is ready: an outage costs one machine, and nodes that are really
 dead come back one after the other. `RepairHeld` is `True` then, with the
 reason `TooManyDown`. When the replacement does not join in `join.deadline`, or
-goes down as well, no other one is made until fewer than half are down or the
-template of the group changes (`ReplacementFailed`). It stays, as it may join
-when the others come back, and it has `join.deadline` again from then on.
+goes down as well, the reason is `ReplacementFailed`, and the next one is made
+`repair.retry_after` later (1 hour by default, from 10 minutes to a day), or at
+once for a new template or `rolling.generation`. The condition names the time.
+The next one takes the place of the one that failed, which is deleted then: it
+stays until then, as it may join when the others come back, and it has
+`join.deadline` again from then on. These replacements go on while
+`JoinFailing` stops the group from asking for other instances, and one that
+joins ends `JoinFailing`.
 `NotReplaced` says that none can be replaced: they are protected, or no
 instance is asked for at the moment. `status.repair` keeps the last
 replacement. With `repair.enabled = false` no node is replaced.
@@ -141,8 +146,8 @@ After `join.max_failures` (3) in a row the group stops asking for instances
 (`JoinFailing`) until the template (`spec.node`, the provider, its group)
 changes or `join.resume_generation` is raised; a node that joins
 (`NodeJoined`) ends the row. A node still joining after `join.slow_after`
-(5 minutes) no longer counts in `joining` (`JoinSlow`), so the autoscaler may
-ask for another one.
+(5 minutes) no longer counts in `joining` (`JoinSlow`): the autoscaler asks for
+no other one for the same work, but may for new work.
 
 **Listings that lag.** The listing of a platform can show a new instance
 later than the answer of the create. The status keeps each request

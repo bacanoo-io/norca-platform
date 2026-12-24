@@ -20,8 +20,8 @@ import (
 // not work would create and delete machines for ever; a node that joins ends
 // the row, and so does a new template (spec.node, the provider, its group)
 // or a raised join.resume_generation. A node still joining after
-// join.slow_after no longer counts as capacity (status.joining), so the
-// autoscaler may ask for another one; it stays in status.nodes as slow.
+// join.slow_after no longer counts as capacity (status.joining): the autoscaler
+// may ask for others for new work. It stays in status.nodes as slow.
 
 // CondJoinFailing is True when the group stopped asking for instances
 // because their nodes did not join.

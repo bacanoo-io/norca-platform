@@ -4,7 +4,10 @@
 package operator
 
 import (
+	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -166,7 +169,8 @@ func reasonAfter(n, i int) string {
 }
 
 // A replacement that does not join, that the provider reports as failed or whose node goes
-// down is followed by no other one, whatever the time, also with a new operator.
+// down is followed by no other one before repair.retry_after. For a new template or
+// rolling.generation there is one at once, which takes the place of the one that failed.
 func TestRepair_NoSecondReplacement(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -185,7 +189,8 @@ func TestRepair_NoSecondReplacement(t *testing.T) {
 		{"its node goes down", func(e *env) { e.down(e.joinNew()...) }, 4, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			e := repairEnv(t, 4, nil)
+			extra := map[string]any{"repair": map[string]any{"retry_after": "24h"}}
+			e := repairEnv(t, 4, extra)
 			nodes := e.nodeIDs()
 			e.down(nodes...)
 			e.advance(16 * time.Minute)
@@ -202,22 +207,126 @@ func TestRepair_NoSecondReplacement(t *testing.T) {
 				t.Fatalf("RepairHeld events: %d", got)
 			}
 
-			// A new template is a new chance, for one instance.
-			made := lastRequest(e.status())
-			e.putGroup(4, map[string]any{"node": map[string]any{"parameters": map[string]any{"image": "next"}}})
-			e.reconcile()
-			e.repairs("a new template", 1+tt.more, reasonTooManyDown)
-			if got := lastRequest(e.status()); got != made+1 || len(e.instances()) != 4 {
-				t.Fatalf("request %d after %d, %d instances", got, made, len(e.instances()))
+			for i, change := range []map[string]any{
+				{"rolling": map[string]any{"mode": "manual", "generation": 1}},
+				{"node": map[string]any{"parameters": map[string]any{"image": "next"}}},
+			} {
+				made := lastRequest(e.status())
+				maps.Copy(extra, change)
+				e.putGroup(4, extra)
+				e.reconcile()
+				e.repairs("a new chance", 1+tt.more*(i+1), reasonTooManyDown)
+				if got := lastRequest(e.status()); got != made+1 || len(e.instances()) != 4 {
+					t.Fatalf("request %d after %d, %d instances", got, made, len(e.instances()))
+				}
+				tt.fail(e)
+				e.repairs("it failed again", 1+tt.more*(i+1), reasonReplacementFailed)
 			}
 		})
+	}
+}
+
+// The next replacement is made repair.retry_after after the last one failed, in its place, as
+// often as it takes, also with a new operator and when the group no longer asks for
+// instances because their nodes do not join. The third one joins.
+func TestRepair_NextReplacement(t *testing.T) {
+	const join = 16 * time.Minute // join.deadline is over
+	for _, tt := range []struct {
+		name   string
+		repair map[string]any
+		want   time.Duration
+	}{
+		{"the shortest", map[string]any{"retry_after": "10m"}, 10 * time.Minute},
+		{"not set", nil, time.Hour},
+		{"other settings only", map[string]any{"after": "15m"}, time.Hour},
+		{"a day", map[string]any{"retry_after": "24h"}, 24 * time.Hour},
+		{"a day as 1d", map[string]any{"retry_after": "1d"}, 24 * time.Hour},
+	} {
+		for _, isRefused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/the provider fails them %t", tt.name, isRefused), func(t *testing.T) {
+				extra := map[string]any{"join": map[string]any{"max_failures": 1}}
+				if tt.repair != nil {
+					extra["repair"] = tt.repair
+				}
+				e := repairEnv(t, 4, extra)
+				e.down(e.nodeIDs()...)
+				e.advance(join)
+				e.repairs("the first", 1, reasonTooManyDown)
+				for i := range 2 {
+					made := lastRequest(e.status())
+					if isRefused {
+						for _, inst := range e.instances() {
+							if !slices.Contains(e.nodeIDs(), "node-"+inst.Name) {
+								e.mock.Fail("dc1", inst.ID, "Quota", "no room")
+							}
+						}
+					} else {
+						e.advance(join)
+					}
+					e.repairs("it failed", 1, reasonReplacementFailed)
+					failed := e.now
+					if c := conditionOf(e.status(), CondJoinFailing); (c["status"] == "True") != isRefused {
+						t.Fatalf("JoinFailing: %+v", c)
+					}
+					next := failed.Add(tt.want).UTC().Format(time.RFC3339)
+					if msg, _ := conditionOf(e.status(), CondRepairHeld)["message"].(string); !strings.Contains(msg, next) {
+						t.Fatalf("the condition does not name %s: %s", next, msg)
+					}
+					e.r = e.newReconciler()
+					e.advance(tt.want - time.Minute)
+					e.repairs("not yet", 1, reasonReplacementFailed)
+					if got := lastRequest(e.status()); got != made {
+						t.Fatalf("try %d: asked for too early: request %d after %d", i, got, made)
+					}
+					e.advance(time.Minute)
+					e.repairs("the next", 1, reasonTooManyDown)
+					e.repairs("one only", 1, reasonTooManyDown)
+					if got := lastRequest(e.status()); got != made+1 || len(e.instances()) != 4 {
+						t.Fatalf("try %d: request %d after %d, %d instances", i, got, made, len(e.instances()))
+					}
+				}
+				if got := len(e.joinNew()); got != 1 {
+					t.Fatalf("%d nodes joined", got)
+				}
+				e.repairs("the third joined, and the next node is replaced", 2, reasonTooManyDown)
+				if c := conditionOf(e.status(), CondJoinFailing); c["status"] != "False" {
+					t.Fatalf("JoinFailing: %+v", c)
+				}
+			})
+		}
+	}
+}
+
+// A replacement that is down and protected stays, and is not looked at without a pause.
+func TestRepair_ProtectedReplacement(t *testing.T) {
+	e := repairEnv(t, 4, nil)
+	e.down(e.nodeIDs()...)
+	e.advance(16 * time.Minute)
+	e.repairs("the first", 1, reasonTooManyDown)
+	node := e.joinNew()[0]
+	meta := e.meta(node)
+	meta[MetaProtect] = "true"
+	e.setMeta(node, meta)
+	e.down(node)
+	e.repairs("it is down", 1, reasonReplacementFailed)
+	e.advance(2 * time.Hour)
+	e.repairs("protected", 1, reasonReplacementFailed)
+	if d := e.reconcile(); d < 30*time.Second {
+		t.Fatalf("the next look is in %s", d)
+	}
+
+	delete(meta, MetaProtect)
+	e.setMeta(node, meta)
+	e.repairs("no longer protected", 2, reasonTooManyDown)
+	if e.hasNode(node) && slices.Contains(e.instanceIDs(), node) || len(e.instances()) != 4 {
+		t.Fatalf("instances %v", e.instanceIDs())
 	}
 }
 
 // When the outage is over the group gets back to its scale, and an outage that is over
 // before repair.after costs nothing.
 func TestRepair_OutageEnds(t *testing.T) {
-	e := repairEnv(t, 3, nil)
+	e := repairEnv(t, 3, map[string]any{"repair": map[string]any{"retry_after": "1d"}})
 	nodes := e.nodeIDs()
 	for range 5 {
 		e.down(nodes...)

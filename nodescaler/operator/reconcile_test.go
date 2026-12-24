@@ -463,12 +463,18 @@ func newEnvMax(t *testing.T, token string, most int) *env {
 	srv := httptest.NewServer(provider.NewHandler(e.lag, token, nil))
 	t.Cleanup(srv.Close)
 	e.url = srv.URL
-	e.r = NewReconciler(e.backend, e.nodes, Config{
-		Region: "eu", AllowHTTP: true, Now: func() time.Time { return e.now },
-	})
-	e.r.providers.cacheFor = 0
+	e.r = e.newReconciler()
 	e.registerProvider(e.now, "")
 	return e
+}
+
+// newReconciler returns an operator that knows only what is stored.
+func (e *env) newReconciler() *Reconciler {
+	r := NewReconciler(e.backend, e.nodes, Config{
+		Region: "eu", AllowHTTP: true, Now: func() time.Time { return e.now },
+	})
+	r.providers.cacheFor = 0
+	return r
 }
 
 func (e *env) registerProvider(heartbeat time.Time, tokenVariable string) {

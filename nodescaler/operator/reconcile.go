@@ -367,7 +367,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	js := r.trackJoins(ctx, obj, client, group, spec, o, prevStatus, now)
 
 	// The instances of nodes that have been down for long are replaced.
-	repaired := r.repairDown(ctx, obj, client, group, spec, o, &js, pend, !undecided && js.Failures < spec.maxFailures(), now)
+	repaired := r.repairDown(ctx, obj, client, group, spec, o, &js, pend, !undecided, now)
 	if c := repaired.cond; c.Status == "True" && (conditionStatusOf(prevStatus, CondRepairHeld) != "True" ||
 		c.Reason == reasonReplacementFailed && conditionReasonOf(prevStatus, CondRepairHeld) != c.Reason) {
 		r.event(ctx, obj, api.ObjectEventTypeWarning, CondRepairHeld, c.Message)
@@ -393,6 +393,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	// first ones of a new request.
 	var indexes []int
 	missing := want - live - repaired.open
+	if failing {
+		// Only a node that is down is still replaced (repair.go).
+		missing = min(missing, repaired.tries)
+	}
 	for i := 1; int64(i) <= missing; i++ {
 		indexes = append(indexes, i)
 	}
@@ -437,7 +441,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	if repaired.open > 0 {
 		provisioned.Message += "; none is asked for in the place of the replacement that failed (" + CondRepairHeld + ")"
 	}
-	if !failing && missing > 0 {
+	if missing > 0 {
 		reqID := r.requestID(obj.Name, seq)
 		instances, issued, joined, err := r.describe(ctx, obj, spec, seq, indexes, now)
 		switch {
@@ -584,7 +588,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	case joining > 0 || len(o.slow) > 0 || notAsked:
 		requeue = r.cfg.JoinCheck
 	}
-	for _, d := range []time.Duration{down.requeue, roll.requeue} {
+	for _, d := range []time.Duration{down.requeue, roll.requeue, repaired.next} {
 		if d > 0 && (requeue == 0 || d < requeue) {
 			requeue = d
 		}

@@ -110,6 +110,8 @@ type groupSpec struct {
 	Repair struct {
 		Enabled *bool  `json:"enabled"`
 		After   string `json:"after"`
+		// RetryAfter is the time from a replacement that failed to the next one.
+		RetryAfter string `json:"retry_after"`
 	} `json:"repair"`
 	Rolling struct {
 		Mode           string `json:"mode"`
