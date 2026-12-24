@@ -829,9 +829,15 @@ func (r *Reconciler) requestID(group string, seq int64) string {
 // instances are not listed yet, the number is used again, and the provider
 // answers with the instances of the first request. When the number was
 // written and the instances are not listed yet, the request is in
-// status.pendingRequests and its instances count as live (pending.go).
+// status.pendingRequests and its instances count as live (pending.go). status.repair
+// names a request too, whose instances can be deleted by now: a replacement is known by a
+// number above that one.
 func (r *Reconciler) nextRequest(obj *api.CustomObject, instances []provider.Instance) int64 {
-	last := lastRequest(normalize(obj.Status))
+	status := normalize(obj.Status)
+	last := lastRequest(status)
+	if repaired := readLastRepair(status); repaired != nil {
+		last = max(last, repaired.Request)
+	}
 	for _, inst := range instances {
 		if n, ok := r.requestNumber(obj.Name, inst.RequestID); ok {
 			last = max(last, n)

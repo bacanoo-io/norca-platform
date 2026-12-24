@@ -405,6 +405,39 @@ func TestRepair_LostWrites(t *testing.T) {
 	e.repairs("not deleted", 1, reasonTooManyDown)
 }
 
+// A replacement whose status write was lost, and that is deleted as it failed, is followed by
+// one replacement: its request has a number of its own, by which it is known.
+func TestRepair_NumberOfAFailedReplacement(t *testing.T) {
+	for _, isRefused := range []bool{false, true} {
+		e := repairEnv(t, 3, nil)
+		e.down(e.nodeIDs()...)
+		e.advance(16 * time.Minute)
+		last := lastRequest(e.status())
+		e.repairs("the first", 1, reasonTooManyDown)
+		status := e.status()
+		status["lastRequest"] = last
+		delete(status, "pendingRequests")
+		e.setStatus(status)
+		e.advance(16 * time.Minute)
+		e.repairs("it did not join", 1, reasonReplacementFailed)
+		e.advance(time.Hour)
+		if isRefused { // at the first try
+			e.mock.SetMax("dc1", 1)
+			e.repairs("the provider makes none", 1, reasonTooManyDown)
+			e.mock.SetMax("dc1", 5)
+		}
+		for range 3 {
+			e.repairs("the next", 1, reasonTooManyDown)
+			if got := len(e.instances()); got != 3 {
+				t.Fatalf("%d instances", got)
+			}
+		}
+		if e.instances()[2].RequestID != "eu/workers-dc1/3" {
+			t.Fatalf("instances %+v", e.instances())
+		}
+	}
+}
+
 // The only node of a group is repaired: one node down is never "too many".
 func TestRepair_TheOnlyNodeOfAGroup(t *testing.T) {
 	e := repairEnv(t, 1, nil)
