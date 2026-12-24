@@ -106,6 +106,19 @@ The operator writes the status of the group:
 | `strayNodes` | Nodes of the group without an instance: `node`, `name`, `instance`, `kind` (`gone`: down, what is left of a deleted instance; `foreign`: ready). |
 | `madeIneligible` | The nodes the operator made ineligible because the provider did not have their instance (`node`, `name`, `at`): only these are made eligible again, when the listing shows their instance. |
 
+**The minimum.** A group has at least one node (`min` is 1 when it is left
+out or 0). The autoscaler keeps the minimum and writes it to
+`spec.replicas`. Nodes that no provider made can stand by for it (they name
+the group in their meta, `norca.scale_standby`): then the scale is lower,
+down to 0. So while `spec.replicas` is not set, the operator asks for no
+instance and removes none, and the message of `Provisioned` says so. In a
+group that the autoscaler does not write to (`enforce = false`, or
+`engine = "external"`) a missing `spec.replicas` is the minimum.
+
+When all nodes of a group are down, the operator repairs none of them
+(`RepairHeld`), but it makes the instance that the autoscaler asks for beside
+them when work waits.
+
 **The join of the nodes.** An instance whose node has not joined by
 `join.deadline` (15 minutes) is deleted, and so is one the provider reports
 as failed: both are join failures (events `JoinTimeout`, `InstanceFailed`).

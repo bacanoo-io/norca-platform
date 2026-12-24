@@ -476,7 +476,7 @@ func (e *env) registerProvider(heartbeat time.Time, tokenVariable string) {
 // putGroup writes a node group with the replicas.
 func (e *env) putGroup(replicas int, extra map[string]any) {
 	spec := map[string]any{
-		"pool": "workers", "datacenter": "dc1", "min": 0, "max": 10, "replicas": replicas,
+		"pool": "workers", "datacenter": "dc1", "min": 1, "max": 10, "replicas": replicas,
 		"provider": "mock", "enabled": true,
 		"node": map[string]any{"reserved": map[string]any{"cpu": 100, "memory": 192}},
 	}

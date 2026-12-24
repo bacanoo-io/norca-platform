@@ -309,6 +309,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	// those of the listing are: a machine can boot before the listing shows
 	// it.
 	awaitedNames := pendingNames(r.cfg.Region, obj.Name, pend)
+	undecided := spec.undecided()
+	if undecided {
+		// Until the autoscaler sets the scale the group stays as it is: no
+		// instance is asked for or removed.
+		o.retiring = readRollout(prevStatus).retiring()
+		_, _, _, live := o.counts()
+		o.retiring = nil // roll says it again
+		spec.Replicas = &live
+	}
 	if r.cfg.Join != nil {
 		live := maps.Clone(awaitedNames)
 		for _, inst := range o.instances {
@@ -416,6 +425,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 	provisioned := condition{Type: CondProvisioned, Status: "True", Reason: "Requested",
 		Message: provisionedMessage(live, want, o.pending)}
 	requested, createFailed, notAsked := false, false, false
+	if undecided && want == live {
+		provisioned.Message = fmt.Sprintf("%d instances; none is asked for until the autoscaler sets spec.replicas", live)
+	}
 	if failing && want > live {
 		provisioned = condition{Type: CondProvisioned, Status: "False", Reason: CondJoinFailing,
 			Message: fmt.Sprintf("%d instances for a scale of %d; none is asked for while the nodes do not join", live, want)}

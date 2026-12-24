@@ -61,6 +61,7 @@ type groupSpec struct {
 	Datacenter string `json:"datacenter"`
 	NodeClass  string `json:"node_class"`
 	Enabled    *bool  `json:"enabled"`
+	Engine     string `json:"engine"`
 	Enforce    bool   `json:"enforce"`
 	Replicas   *int64 `json:"replicas"`
 	Min        int64  `json:"min"`
@@ -211,13 +212,24 @@ func decodeSpec(spec map[string]any) (*groupSpec, error) {
 // enabled reports whether the group is not disabled.
 func (s *groupSpec) enabled() bool { return s.Enabled == nil || *s.Enabled }
 
-// replicas is the scale: spec.replicas, or min when it is not set.
+// replicas is the scale: spec.replicas, or min (at least 1) when it is not set
+// and the autoscaler does not set it.
 func (s *groupSpec) replicas() int64 {
 	if s.Replicas != nil {
 		return *s.Replicas
 	}
-	return s.Min
+	return max(s.Min, 1)
 }
+
+// undecided reports whether the scale is not set and the autoscaler is to set
+// it. It writes no scale while nodes that no provider made stand by for the
+// whole minimum of the group: then the group has no instance.
+func (s *groupSpec) undecided() bool {
+	return s.Replicas == nil && s.Enforce && s.Engine != engineExternal
+}
+
+// engineExternal is the engine of a group that the autoscaler leaves alone.
+const engineExternal = "external"
 
 // providerGroup is the group (zone) of the provider: spec.group, or the
 // datacenter when it is not set.
