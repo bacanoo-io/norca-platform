@@ -4,8 +4,11 @@
 package operator
 
 import (
+	"fmt"
 	"testing"
 	"time"
+
+	provider "github.com/bacanoo-io/norca-platform/provider/node"
 )
 
 // newStart returns the fields of a group that starts its row of failures anew: with a new
@@ -88,5 +91,49 @@ func TestJoin_NewTemplateIsNotWritten(t *testing.T) {
 	e.reconcile()
 	if st := e.status(); joinFailures(st) != 3 {
 		t.Fatalf("join: %+v", st["join"])
+	}
+}
+
+// A request from before the change whose machines the provider does not list is made again with
+// its own number. A provider that has none of them left makes machines of the new template, whose
+// failures count. One that has them answers with those of the old one, which do not.
+func TestJoin_RequestIsMadeAgain(t *testing.T) {
+	for _, isLost := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the machines are lost %t", isLost), func(t *testing.T) {
+			e := newEnv(t, "")
+			if !isLost {
+				e.lag.hide(func(provider.Instance) bool { return true })
+			}
+			e.putGroup(3, nil)
+			e.reconcile()
+			if isLost {
+				for _, inst := range e.instances() {
+					if err := e.mock.Delete(t.Context(), "dc1", inst.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			e.putGroup(3, newStart(false))
+			e.reconcile()
+			e.advance(e.r.cfg.ListGrace + time.Second)
+			e.reconcile()
+			for _, inst := range e.instances() {
+				if inst.RequestID != "eu/workers-dc1/1" {
+					t.Fatalf("instance %+v", inst)
+				}
+			}
+			e.lag.hide(nil)
+			e.r = e.newReconciler()
+			e.reconcile()
+			e.failJoins(true)
+			e.reconcile()
+			want := 0.0
+			if isLost {
+				want = 3
+			}
+			if st := e.status(); joinFailures(st) != want || e.eventCount("InstanceFailed") != 3 {
+				t.Fatalf("join: %+v, %d failed", st["join"], e.eventCount("InstanceFailed"))
+			}
+		})
 	}
 }

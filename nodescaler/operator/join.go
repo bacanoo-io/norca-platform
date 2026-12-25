@@ -21,7 +21,9 @@ import (
 // the row, and so does a new template (spec.node, the provider, its group)
 // or a raised join.resume_generation. An instance that was asked for before that says
 // nothing about the new template: it is deleted all the same when it does not join, but
-// neither its failure nor its join counts (joinState.Before).
+// neither its failure nor its join counts. The instance itself says which it is
+// (LabelJoinRevision), as a request can be made again after the change, and then either its
+// first machines answer or new ones are made.
 //
 // What the nodes share can also be mended without a change of the group: an image under
 // its name, a network. So a stopped group tries one instance join.retry_after after the
@@ -59,9 +61,6 @@ type joinState struct {
 	// group was stopped, and Try the number of that request, 0 for none.
 	Since time.Time
 	Try   int64
-	// Before is the number of the last request from before the template and the resume
-	// generation. The instances of the requests up to it do not count.
-	Before int64
 	// failedNow says that a node did not join in this look. It is not stored.
 	failedNow bool
 	// Deleted are the instances deleted here (failed or late) whose node
@@ -92,9 +91,6 @@ func readJoinState(status map[string]any) joinState {
 	if v, ok := m["try"].(float64); ok {
 		j.Try = int64(v)
 	}
-	if v, ok := m["before"].(float64); ok {
-		j.Before = int64(v)
-	}
 	list, _ := m["deleted"].([]any)
 	for _, item := range list {
 		d, _ := item.(map[string]any)
@@ -120,9 +116,6 @@ func (j joinState) doc() map[string]any {
 	}
 	if j.Try > 0 {
 		doc["try"] = j.Try
-	}
-	if j.Before > 0 {
-		doc["before"] = j.Before
 	}
 	if len(j.Deleted) > 0 {
 		list := make([]any, 0, len(j.Deleted))
@@ -220,9 +213,8 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 	j := readJoinState(status)
 	if rev := spec.templateRevision(); j.Revision != rev || spec.Join.ResumeGeneration > j.Resumed {
 		// A new template ends the row of failures; the nodes of the deleted
-		// instances are still to be purged. An instance with a larger number than the
-		// status knows is of a look that did not write it, most likely of this template.
-		j = joinState{Revision: rev, Resumed: spec.Join.ResumeGeneration, Deleted: j.Deleted, Before: lastNumber(status)}
+		// instances are still to be purged.
+		j = joinState{Revision: rev, Resumed: spec.Join.ResumeGeneration, Deleted: j.Deleted}
 	}
 	if j.Since.After(now) {
 		j.Since = now // another operator wrote it, whose clock was ahead
@@ -232,6 +224,11 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 	o.slow = map[string]bool{}
 	awaited := r.awaitedReplacement(obj.Name, status, spec, now)
 
+	counts := func(inst provider.Instance) bool {
+		of := inst.Labels[LabelJoinRevision]
+		return of == "" || of == spec.joinRevision()
+	}
+
 	isListed := map[string]bool{}
 	for _, inst := range o.instances {
 		isListed[inst.ID] = true
@@ -240,8 +237,6 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 	for _, inst := range o.instances {
 		node, hasNode := o.nodeOf[instanceKey(inst)]
 		age := now.Sub(inst.CreatedAt)
-		number, isNumbered := r.requestNumber(obj.Name, inst.RequestID)
-		counts := !isNumbered || number > j.Before
 		var failure string
 		switch {
 		case inst.State == provider.StateFailed:
@@ -257,7 +252,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 				kept = append(kept, inst)
 				continue
 			}
-			if counts {
+			if counts(inst) {
 				j.Failures++
 				j.LastFailure = failure
 				j.Since, j.failedNow = now, true
@@ -279,7 +274,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 		switch {
 		case hasNode && !prev[inst.ID].joined:
 			// A node joined: the row of failures ends.
-			if counts {
+			if counts(inst) {
 				j.Failures, j.LastFailure, j.Since, j.Try, j.failedNow = 0, "", time.Time{}, 0, false
 			}
 			r.event(ctx, obj, api.ObjectEventTypeNormal, "NodeJoined",
@@ -306,7 +301,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 		// A try whose status was not written is noted when it is listed.
 		for _, inst := range o.instances {
 			n, _ := r.requestNumber(obj.Name, inst.RequestID)
-			if _, hasNode := o.nodeOf[instanceKey(inst)]; !hasNode && isLive(inst) && n > max(j.Try, j.Before) {
+			if _, hasNode := o.nodeOf[instanceKey(inst)]; !hasNode && isLive(inst) && counts(inst) && n > j.Try {
 				j.Since, j.Try = now, n
 			}
 		}

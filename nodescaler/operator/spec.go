@@ -28,6 +28,8 @@ const (
 	LabelClass      = "norca.class"
 	LabelNodeGroup  = "norca.node_group"
 	LabelRequest    = "norca.request"
+	// LabelJoinRevision says for which row of join failures the instance counts (joinRevision).
+	LabelJoinRevision = "norca.join_revision"
 
 	// MetaInstance is the meta key of a node with the name of its instance
 	// (the name the operator gave it in the request): how a node is matched
@@ -293,6 +295,12 @@ func (s *groupSpec) templateRevision() string {
 	data, _ := json.Marshal(map[string]any{"provider": s.Provider, "group": s.providerGroup(), "node": s.Node})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:6])
+}
+
+// joinRevision identifies the row of join failures that an instance counts for: its template,
+// and how often the row was started again by hand.
+func (s *groupSpec) joinRevision() string {
+	return fmt.Sprintf("%s/%d", s.templateRevision(), s.Join.ResumeGeneration)
 }
 
 func durationOr(s string, def time.Duration) time.Duration {

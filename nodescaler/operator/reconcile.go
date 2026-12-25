@@ -479,6 +479,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 				Labels: map[string]string{
 					LabelRegion: r.cfg.Region, LabelPool: spec.Pool, LabelDatacenter: spec.Datacenter,
 					LabelClass: spec.NodeClass, LabelNodeGroup: obj.Name, LabelRequest: reqID,
+					LabelJoinRevision: spec.joinRevision(),
 				},
 			}
 			created, err := client.Create(ctx, group, req)
