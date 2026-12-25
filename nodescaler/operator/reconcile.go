@@ -861,16 +861,22 @@ func (r *Reconciler) requestID(group string, seq int64) string {
 // replacement is known by a number above the one in status.repair.
 func (r *Reconciler) nextRequest(obj *api.CustomObject, instances []provider.Instance) int64 {
 	status := normalize(obj.Status)
-	last := max(lastRequest(status), readJoinState(status).Try)
-	if repaired := readLastRepair(status); repaired != nil {
-		last = max(last, repaired.Request)
-	}
+	last := lastNumber(status)
 	for _, inst := range instances {
 		if n, ok := r.requestNumber(obj.Name, inst.RequestID); ok {
 			last = max(last, n)
 		}
 	}
 	return last + 1
+}
+
+// lastNumber is the largest number of a request that the status names, 0 for none.
+func lastNumber(status map[string]any) int64 {
+	last := max(lastRequest(status), readJoinState(status).Try)
+	if repaired := readLastRepair(status); repaired != nil {
+		last = max(last, repaired.Request)
+	}
+	return last
 }
 
 // requestNumber is the number of the request with the ID, when it is one of the group.

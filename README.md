@@ -101,7 +101,7 @@ The operator writes the status of the group:
 | `nodes` | One entry per instance: `instance`, `state`, `request`, `created`, `node` and `ready` once it joined, `slow` while it joins after `join.slow_after`. |
 | `lastRequest` | The number of the last request. |
 | `pendingRequests` | The requests the provider answered whose instances its listing has not all shown: `number`, `count` (the instances the request made), `at` (when it was made, the last time), `asks` (how many times it was made), `asked` (the largest number of instances it was made for: its instances have the names `<base>-<number>-1` to `-<asked>`), `listed` (the IDs of the instances a listing has shown) and `listedNames` (their names: a request made again does not name them). |
-| `join` | The join failures in a row (`failures`, `lastFailure`), the template (`revision`) and `resumed` generation they count for, `since`, the time of the last failure or of the last instance tried while the group was stopped, and `try`, the number of that request. |
+| `join` | The join failures in a row (`failures`, `lastFailure`), the template (`revision`) and `resumed` generation they count for, `since`, the time of the last failure or of the last instance tried while the group was stopped, `try`, the number of that request, and `before`, the number of the last request from before that template and generation: its instances and the earlier ones do not count. |
 | `conditions` | `ProviderAvailable` (`UnknownProvider`, `ProviderUnavailable`, `UnknownGroup`, `InvalidProvider`), `Provisioned` (`Quota`, `NoCapacity`, `Invalid`, `ProviderError`, `JoinFailing`, `NotListed`), `JoinFailing` (`TooManyFailures`, `WaitingForJoin`, `RetryDue`), `RepairHeld` (`TooManyDown`, `ReplacementFailed`, `NotReplaced`), `ForeignNode` and `NetworkCovered` (`Covered`, `NotCovered`, `NetworkUnchecked`, `NoNetwork`). |
 | `strayNodes` | Nodes of the group without an instance: `node`, `name`, `instance`, `kind` (`gone`: down, what is left of a deleted instance; `foreign`: ready). |
 | `madeIneligible` | The nodes the operator made ineligible because the provider did not have their instance (`node`, `name`, `at`): only these are made eligible again, when the listing shows their instance. |
@@ -144,7 +144,8 @@ not.
 as failed: both are join failures (events `JoinTimeout`, `InstanceFailed`).
 After `join.max_failures` (3) in a row the group stops asking for instances
 (`JoinFailing`) until the template (`spec.node`, the provider, its group)
-changes or `join.resume_generation` is raised. Meanwhile it tries one
+changes or `join.resume_generation` is raised. Of the instances that were asked
+for before that, neither a failure nor a join counts any more. Meanwhile it tries one
 instance (`JoinRetried`) `join.retry_after` after the last failure (1 hour by
 default, from 10 minutes to a day), while no other instance still joins and the
 repair has no replacement of its own on the way. The condition names the time,
