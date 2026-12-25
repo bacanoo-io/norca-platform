@@ -105,7 +105,7 @@ func parseFlags(args []string) (*flags, error) {
 	fs.StringVar(&f.logLevel, "log-level", "info", "log level: debug, info, warn or error")
 	fs.BoolVar(&f.showVersion, "version", false, "print the version and exit")
 	fs.DurationVar(&f.orphanSweep, "orphan-sweep", 5*time.Minute, "period of the sweep of orphaned instances")
-	fs.DurationVar(&f.orphanAfter, "orphan-after", 15*time.Minute, "age after which an orphaned instance without a node is deleted")
+	fs.DurationVar(&f.orphanAfter, "orphan-after", 15*time.Minute, "time after which an orphaned instance without a node is deleted, from when the sweep saw it first")
 	fs.DurationVar(&f.listGrace, "list-grace", 2*time.Minute, "how long the instances of a request count as live while the listing of the provider does not show them yet; after it the request is made again with the same ID")
 	fs.BoolVar(&f.deleteOrphans, "delete-orphans", false, "delete orphaned instances that run a node too (otherwise they are only reported)")
 	fs.BoolVar(&f.bootstrap, "bootstrap", true, "send each instance a bootstrap with the certificate and the configuration of its node")

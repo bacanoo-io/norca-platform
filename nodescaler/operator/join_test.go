@@ -379,8 +379,13 @@ func TestJoin_TryIsMadeOnce(t *testing.T) {
 		if got := e.lag.asked(); len(got) != 3 || got[1] != got[2] {
 			t.Fatalf("requests %v", got)
 		}
+		e.advance(time.Minute)
 		e.lag.hide(nil)
-		e.stopped("listed, and too late", 0, "TooManyFailures")
+		e.stopped("listed", 1, "WaitingForJoin")
+		e.advance(14 * time.Minute)
+		e.stopped("15 minutes after the last answer", 1, "WaitingForJoin")
+		e.advance(time.Minute)
+		e.stopped("too late", 0, "TooManyFailures")
 	})
 	t.Run("it is gone before it is listed", func(t *testing.T) {
 		e := stoppedEnv(t)

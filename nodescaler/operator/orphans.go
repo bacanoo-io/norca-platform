@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	provider "github.com/bacanoo-io/norca-platform/provider/node"
@@ -19,12 +20,23 @@ import (
 // Orphans. An instance with the labels of this operator (its region and a
 // node group) whose node group is gone, or no longer names the provider and
 // the group the instance is in, is an orphan: no reconcile of a group sees
-// it. The sweep deletes an orphan that has no node once it is older than the
-// join deadline. An orphan with a node runs work: it is left as it is and
+// it. The sweep deletes an orphan that has no node once OrphanAfter has passed since it saw the
+// instance first (instancesSeen). An orphan with a node runs work: it is left as it is and
 // reported (an OrphanedInstance event in the log of its NodeProvider), and
 // deleted only when the operator runs with -delete-orphans (Config
 // DeleteOrphans). Orphans with a node come from a group deleted with the
 // deletion policy orphan, or whose finalizer was removed by force.
+
+// instancesSeen is since when the sweep knows the instances of this region, whoever they belong
+// to, by the clock of this operator. The time that a provider made one at is by another clock,
+// and an instance without a group has no status that could keep it. So another operator counts
+// anew, and an orphan lives longer by that.
+type instancesSeen struct {
+	l  sync.Mutex // one sweep at a time
+	at map[instanceSeen]time.Time
+}
+
+type instanceSeen struct{ provider, group, id string }
 
 // SweepOrphans looks at every group of every available provider once and
 // deletes the orphans without a node. It returns the number deleted.
@@ -33,7 +45,20 @@ func (r *Reconciler) SweepOrphans(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	r.seen.l.Lock()
+	defer r.seen.l.Unlock()
 	now := r.now()
+	before, listed := r.seen.at, map[instanceSeen]bool{}
+	r.seen.at = map[instanceSeen]time.Time{}
+	defer func() {
+		// Nothing is known of what could not be listed.
+		for key, at := range before {
+			reg := all[key.provider]
+			if reg != nil && reg.Groups[key.group] && !listed[instanceSeen{provider: key.provider, group: key.group}] {
+				r.seen.at[key] = at
+			}
+		}
+	}()
 	deleted := 0
 	for _, name := range slices.Sorted(maps.Keys(all)) {
 		reg := all[name]
@@ -53,8 +78,21 @@ func (r *Reconciler) SweepOrphans(ctx context.Context) (int, error) {
 				complete = false
 				continue
 			}
+			listed[instanceSeen{provider: name, group: group}] = true
 			for _, inst := range pg.Instances {
-				orphan, node := r.orphan(ctx, name, group, inst, now)
+				if inst.Labels[LabelNodeGroup] == "" || inst.Labels[LabelRegion] != r.cfg.Region {
+					continue
+				}
+				key := instanceSeen{provider: name, group: group, id: inst.ID}
+				at, ok := before[key]
+				if !ok || at.After(now) {
+					at = now
+				}
+				r.seen.at[key] = at
+				if now.Sub(at) < r.cfg.OrphanAfter {
+					continue
+				}
+				orphan, node := r.orphan(ctx, name, group, inst)
 				if !orphan {
 					continue
 				}
@@ -106,14 +144,11 @@ func (r *Reconciler) addCounter(name string, v float64, labels ...string) {
 }
 
 // orphan reports whether an instance is an orphan: of this region, of a node
-// group that is gone or no longer this provider's group, and older than the
-// orphan age. The node of the instance is returned when it has one.
-func (r *Reconciler) orphan(ctx context.Context, providerName, group string, inst provider.Instance, now time.Time) (bool, *Node) {
+// group that is gone or no longer this provider's group. The node of the instance is returned
+// when it has one.
+func (r *Reconciler) orphan(ctx context.Context, providerName, group string, inst provider.Instance) (bool, *Node) {
 	ng := inst.Labels[LabelNodeGroup]
-	if ng == "" || inst.Labels[LabelRegion] != r.cfg.Region || inst.State == provider.StateDeleting {
-		return false, nil
-	}
-	if inst.CreatedAt.IsZero() || now.Sub(inst.CreatedAt) < r.cfg.OrphanAfter {
+	if inst.State == provider.StateDeleting {
 		return false, nil
 	}
 	obj, err := r.Objects.ReadObject(ctx, NodeGroupKind, "", ng)

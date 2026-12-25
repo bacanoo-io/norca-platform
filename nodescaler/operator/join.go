@@ -14,7 +14,8 @@ import (
 )
 
 // The join of the nodes. An instance whose node has not joined by the join
-// deadline is deleted, and so is one the provider reports as failed; both
+// deadline, counted from when the operator saw it first (observed.age), is
+// deleted, and so is one the provider reports as failed; both
 // are join failures. After join.max_failures in a row the group stops
 // asking for instances (condition JoinFailing), because a template that does
 // not work would create and delete machines for ever; a node that joins ends
@@ -236,13 +237,13 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 	kept := o.instances[:0]
 	for _, inst := range o.instances {
 		node, hasNode := o.nodeOf[instanceKey(inst)]
-		age := now.Sub(inst.CreatedAt)
+		age := o.age(inst, now)
 		var failure string
 		switch {
 		case inst.State == provider.StateFailed:
 			failure = fmt.Sprintf("instance %s failed: %s %s", inst.ID, inst.Reason, inst.Message)
 		case (inst.State == provider.StateCreating || inst.State == provider.StateRunning) && !hasNode &&
-			!inst.CreatedAt.IsZero() && age > deadline && !awaited(inst.RequestID):
+			age > deadline && !awaited(inst.RequestID):
 			failure = fmt.Sprintf("the node of instance %s did not join in %s", inst.ID, deadline)
 		}
 		if failure != "" {
@@ -280,7 +281,7 @@ func (r *Reconciler) trackJoins(ctx context.Context, obj *api.CustomObject, clie
 			r.event(ctx, obj, api.ObjectEventTypeNormal, "NodeJoined",
 				fmt.Sprintf("node %s of instance %s joined", node.ID, inst.ID))
 		case !hasNode && (inst.State == provider.StateCreating || inst.State == provider.StateRunning) &&
-			!inst.CreatedAt.IsZero() && age > slowAfter:
+			age > slowAfter:
 			o.slow[inst.ID] = true
 			if !prev[inst.ID].slow {
 				r.event(ctx, obj, api.ObjectEventTypeWarning, "JoinSlow",

@@ -97,6 +97,7 @@ func TestOrphans_WithNodeReportedOrDeleted(t *testing.T) {
 	labels := map[string]string{LabelRegion: "eu", LabelNodeGroup: "deleted-group", LabelDatacenter: "dc1", LabelPool: "workers"}
 	withNode := e.createRaw("r-node", labels)
 	e.nodes.set(Node{ID: "n9", Name: "node-9", Instance: withNode, Ready: true})
+	e.sweep() // it sees them
 	e.advance(16 * time.Minute)
 
 	// Reported in the log of the provider, and left.
@@ -143,6 +144,7 @@ func TestOrphans_Metrics(t *testing.T) {
 	e.createRaw("r-gone", labels)
 	withNode := e.createRaw("r-node", labels)
 	e.nodes.set(Node{ID: "n9", Name: "node-9", Instance: withNode, Ready: true})
+	e.sweep() // it sees them
 	e.advance(16 * time.Minute)
 
 	// The orphan without a node is deleted, the one with a node is left.
@@ -166,6 +168,7 @@ func TestOrphans_MetricsOfAnUnfinishedSweep(t *testing.T) {
 	labels := map[string]string{LabelRegion: "eu", LabelNodeGroup: "deleted-group", LabelDatacenter: "dc1", LabelPool: "workers"}
 	withNode := e.createRaw("r-node", labels)
 	e.nodes.set(Node{ID: "n9", Name: "node-9", Instance: withNode, Ready: true})
+	e.sweep() // it sees them
 	e.advance(16 * time.Minute)
 	e.sweep()
 	orphans := metricKey(metricOrphans, []string{"provider", "mock"})

@@ -98,7 +98,7 @@ The operator writes the status of the group:
 | `joining` | Live instances whose node has not joined yet, without the slow ones (they no longer count as capacity). |
 | `failed` | Instances the provider reports as failed. |
 | `capacity`, `allocatable` | The size of a machine from the provider, less `spec.node.reserved`. |
-| `nodes` | One entry per instance: `instance`, `state`, `request`, `created`, `node` and `ready` once it joined, `slow` while it joins after `join.slow_after`. |
+| `nodes` | One entry per instance: `instance`, `state`, `request`, `created` (by the clock of the provider), `seen` (when the operator saw it first, by its own clock), `node` and `ready` once it joined, `slow` while it joins after `join.slow_after`. |
 | `lastRequest` | The number of the last request. |
 | `pendingRequests` | The requests the provider answered whose instances its listing has not all shown: `number`, `count` (the instances the request made), `at` (when it was made, the last time), `asks` (how many times it was made), `asked` (the largest number of instances it was made for: its instances have the names `<base>-<number>-1` to `-<asked>`), `listed` (the IDs of the instances a listing has shown) and `listedNames` (their names: a request made again does not name them). |
 | `join` | The join failures in a row (`failures`, `lastFailure`), the template (`revision`) and `resumed` generation they count for, `since`, the time of the last failure or of the last instance tried while the group was stopped, and `try`, the number of that request. An instance counts when its label `norca.join_revision` names that template and generation. |
@@ -140,7 +140,8 @@ the group or of a window of its `schedule`, whether the window is active or
 not.
 
 **The join of the nodes.** An instance whose node has not joined by
-`join.deadline` (15 minutes) is deleted, and so is one the provider reports
+`join.deadline` (15 minutes) is deleted, counted from when the operator saw the
+instance first (`status.nodes[].seen`), and so is one the provider reports
 as failed: both are join failures (events `JoinTimeout`, `InstanceFailed`).
 After `join.max_failures` (3) in a row the group stops asking for instances
 (`JoinFailing`) until the template (`spec.node`, the provider, its group)
@@ -382,7 +383,8 @@ the instances are asked for anyway.
 **Orphans.** Every `-orphan-sweep` (5 minutes) the leader looks at the groups
 of the available providers: an instance of this region whose node group is
 gone, or no longer names that provider and group, is deleted after
-`-orphan-after` (15 minutes) if it has no node; one with a node is left alone
+`-orphan-after` (15 minutes) if it has no node, counted from when the sweep saw
+it first, so a new leader counts anew; one with a node is left alone
 and logged. With `-metrics-addr`, `norca_nodescaler_orphaned_instances` (the
 orphans the last sweep left) and `norca_nodescaler_orphans_deleted_total`
 count them by provider.

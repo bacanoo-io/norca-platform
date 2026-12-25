@@ -70,8 +70,9 @@ type Config struct {
 	RetryAfter time.Duration
 	JoinCheck  time.Duration
 
-	// OrphanAfter is the age after which an orphaned instance without a
-	// node is deleted (default 15 minutes, the default join deadline).
+	// OrphanAfter is the time after which an orphaned instance without a
+	// node is deleted (default 15 minutes, the default join deadline), from when the
+	// sweep saw it first.
 	OrphanAfter time.Duration
 
 	// ListGrace is how long the instances of a request count as live while
@@ -128,6 +129,7 @@ type Reconciler struct {
 
 	cfg       Config
 	providers *providers
+	seen      instancesSeen
 	log       *slog.Logger
 	now       func() time.Time
 }
@@ -192,6 +194,10 @@ type observed struct {
 	capacity  *provider.Capacity
 	nodeOf    map[string]Node // the joined node of an instance, by instanceKey
 	slow      map[string]bool // instances still joining after join.slow_after
+	// seen is when the operator saw an instance first, by its ID and the clock of the operator
+	// (status.nodes), or the last answer that named it (status.pendingRequests). One that is
+	// not in it is seen now for the first time.
+	seen map[string]time.Time
 	// retiring are the old instances of replacements that surge: they no
 	// longer count in the scale (rollout.go).
 	retiring map[string]bool
@@ -202,13 +208,32 @@ type observed struct {
 }
 
 // observe takes the instances of the group from the provider's group.
-func (r *Reconciler) observe(group string, pg *provider.Group) *observed {
-	o := &observed{capacity: pg.Capacity, nodeOf: map[string]Node{}}
+// The status says since when it knows them.
+func (r *Reconciler) observe(group string, pg *provider.Group, status map[string]any, now time.Time) *observed {
+	o := &observed{capacity: pg.Capacity, nodeOf: map[string]Node{}, seen: map[string]time.Time{}}
+	asked := map[string]time.Time{}
+	for _, p := range readPending(status) {
+		asked[r.requestID(group, p.Number)] = p.At
+	}
 	for _, inst := range pg.Instances {
 		if inst.Labels[LabelNodeGroup] == group && (inst.Labels[LabelRegion] == "" || inst.Labels[LabelRegion] == r.cfg.Region) {
 			o.instances = append(o.instances, inst)
+			if at, ok := asked[inst.RequestID]; ok {
+				o.seen[inst.ID] = at
+			}
 		}
 	}
+	list, _ := status["nodes"].([]any)
+	for _, raw := range list {
+		doc, _ := raw.(map[string]any)
+		id, _ := doc["instance"].(string)
+		at, _ := doc["seen"].(string)
+		if seen, err := time.Parse(time.RFC3339, at); err == nil {
+			o.seen[id] = seen
+		}
+	}
+	// A time that is to come was written by an operator with another clock.
+	maps.DeleteFunc(o.seen, func(_ string, at time.Time) bool { return at.After(now) })
 	return o
 }
 
@@ -239,6 +264,15 @@ func (o *observed) counts() (ready, joining, failed, live int64) {
 		}
 	}
 	return ready, joining, failed, live
+}
+
+// age is how long the operator knows the instance. The time that the provider made it at is
+// by another clock, or not known.
+func (o *observed) age(inst provider.Instance, now time.Time) time.Duration {
+	if seen, ok := o.seen[inst.ID]; ok {
+		return now.Sub(seen)
+	}
+	return 0
 }
 
 // isJoining reports whether an instance has no node yet, also a slow one.
@@ -307,8 +341,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 		return r.unavailable(ctx, obj, "ProviderUnavailable", fmt.Sprintf("provider %q: %v", spec.Provider, err))
 	}
 
-	o := r.observe(obj.Name, pg)
 	prevStatus := normalize(obj.Status)
+	o := r.observe(obj.Name, pg, prevStatus, now)
 	// The requests whose instances the listing has not all shown: within the
 	// grace time those instances count as live.
 	pend := r.pending(obj.Name, prevStatus, o.instances)
@@ -544,7 +578,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key controller.ObjectKey) (t
 		status["replicas"] = ready
 		status["joining"] = joining
 		status["failed"] = failed
-		status["nodes"] = nodeRecords(o, down.removal, roll.state)
+		status["nodes"] = nodeRecords(o, down.removal, roll.state, now)
 		if d := roll.state.doc(); d != nil {
 			status["rollout"] = d
 		} else {
@@ -890,7 +924,7 @@ func (r *Reconciler) requestNumber(group, id string) (int64, bool) {
 // nodeRecords is status.nodes: an entry per instance with its node, the phase
 // of the one a scale down removes (removing) and of those being replaced
 // (replacing).
-func nodeRecords(o *observed, m *removal, ro *rollout) []any {
+func nodeRecords(o *observed, m *removal, ro *rollout, now time.Time) []any {
 	insts := slices.Clone(o.instances)
 	slices.SortFunc(insts, func(a, b provider.Instance) int { return strings.Compare(a.ID, b.ID) })
 	out := make([]any, 0, len(insts))
@@ -898,6 +932,7 @@ func nodeRecords(o *observed, m *removal, ro *rollout) []any {
 		rec := map[string]any{
 			"instance": inst.ID, "state": inst.State, "request": inst.RequestID,
 			"created": inst.CreatedAt.UTC().Format(time.RFC3339),
+			"seen":    now.Add(-o.age(inst, now)).UTC().Format(time.RFC3339),
 		}
 		if inst.Reason != "" {
 			rec["reason"] = inst.Reason

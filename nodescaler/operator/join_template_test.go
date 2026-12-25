@@ -87,6 +87,7 @@ func TestJoin_NewTemplateIsNotWritten(t *testing.T) {
 	e.putGroup(4, newStart(false))
 	e.reconcile()
 	e.setStatus(before)
+	e.reconcile()
 	e.advance(16 * time.Minute)
 	e.reconcile()
 	if st := e.status(); joinFailures(st) != 3 {

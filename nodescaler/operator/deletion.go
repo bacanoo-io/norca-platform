@@ -208,7 +208,7 @@ func (r *Reconciler) deleteGroup(ctx context.Context, obj *api.CustomObject) (ti
 		state.Waiting = append(state.Waiting, fmt.Sprintf("provider %q: %v", spec.Provider, err))
 		return r.deletionStatus(ctx, obj, spec, state, nil, nil, now)
 	}
-	o := r.observe(obj.Name, pg)
+	o := r.observe(obj.Name, pg, prev, now)
 	// The requests whose instances the listing has not all shown (pending.go):
 	// those instances are instances of the group too, and are dealt with
 	// once the listing shows them.
@@ -534,7 +534,7 @@ func (r *Reconciler) deletionStatus(ctx context.Context, obj *api.CustomObject, 
 		if o != nil {
 			ready, joining, failed, _ := o.counts()
 			status["replicas"], status["joining"], status["failed"] = ready, joining, failed
-			status["nodes"] = nodeRecords(o, nil, nil)
+			status["nodes"] = nodeRecords(o, nil, nil, now)
 			if d := pendingDocs(pend); d != nil {
 				status["pendingRequests"] = d
 			} else {

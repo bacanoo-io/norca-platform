@@ -368,6 +368,7 @@ func (f *fakeNodes) set(nodes ...Node) {
 // env is a reconciler on a fake backend, with a mock provider served over
 // HTTP and registered as the NodeProvider "mock".
 type env struct {
+	skew    time.Duration // how far the clock of the operator is ahead
 	t       *testing.T
 	backend *fake.Backend
 	nodes   *fakeNodes
@@ -474,7 +475,7 @@ func newEnvMax(t *testing.T, token string, most int) *env {
 // newReconciler returns an operator that knows only what is stored.
 func (e *env) newReconciler() *Reconciler {
 	r := NewReconciler(e.backend, e.nodes, Config{
-		Region: "eu", AllowHTTP: true, Now: func() time.Time { return e.now },
+		Region: "eu", AllowHTTP: true, Now: func() time.Time { return e.now.Add(e.skew) },
 	})
 	r.providers.cacheFor = 0
 	return r

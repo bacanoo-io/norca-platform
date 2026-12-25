@@ -232,7 +232,7 @@ func (r *Reconciler) repairDown(ctx context.Context, obj *api.CustomObject, clie
 	_, _, _, live := o.counts()
 	missing := spec.replicas() - live
 	isLate := func(inst provider.Instance) bool {
-		return !inst.CreatedAt.IsZero() && now.Sub(inst.CreatedAt) > spec.joinDeadline()
+		return o.age(inst, now) > spec.joinDeadline()
 	}
 	state := r.replacementOf(last, obj.Name, o, isLate, pend, missing > 0, request)
 	switch {
