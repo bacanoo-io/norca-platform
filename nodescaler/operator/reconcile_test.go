@@ -393,6 +393,7 @@ type laggingProvider struct {
 	requests []string
 	last     provider.CreateRequest // the last create request
 	lose     bool                   // the answer of the next create is lost
+	unnamed  bool                   // the listing does not name the requests of the instances
 }
 
 // loseNextAnswer makes the next create happen and its answer fail.
@@ -432,6 +433,11 @@ func (l *laggingProvider) Group(ctx context.Context, group string, params map[st
 	defer l.mu.Unlock()
 	if l.hidden != nil {
 		g.Instances = slices.DeleteFunc(g.Instances, l.hidden)
+	}
+	for i := range g.Instances {
+		if l.unnamed {
+			g.Instances[i].RequestID = ""
+		}
 	}
 	return g, nil
 }

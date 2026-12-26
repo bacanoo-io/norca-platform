@@ -44,11 +44,11 @@ import (
 // the node was the node of an instance all along. A node that had the name
 // before the instance was made does not, and stays ineligible. So does one that
 // was ineligible already, that a second ready node made foreign, or that is
-// being drained: the operator only undoes what it did, for this one reason. Of
-// a node that names no request (it did not get the bootstrap of the operator)
-// only the times are known: the instance has to be made before the node was
-// made ineligible, which is right as far as the clocks of the provider and of
-// the operator agree.
+// being drained: the operator only undoes what it did, for this one reason. When
+// the node names no request (it did not get the bootstrap of the operator), or
+// the provider does not, only the times are known: the instance has to be made
+// before the node was made ineligible, which is right as far as the clocks of
+// the provider and of the operator agree.
 
 // CondForeignNode is True when a ready node of the group runs without an
 // instance of the operator.
@@ -302,9 +302,10 @@ func (r *Reconciler) restoreEligible(ctx context.Context, obj *api.CustomObject,
 }
 
 // hadNameFirst reports whether a node that was made ineligible at a time was not the node of
-// the instance. request is the one that the node says it is of, "" when it names none.
+// the instance. request is the one that the node says it is of, "" when it names none. The times
+// are asked when the node or the provider names no request.
 func hadNameFirst(request string, inst provider.Instance, at time.Time) bool {
-	if request != "" {
+	if request != "" && inst.RequestID != "" {
 		return request != inst.RequestID
 	}
 	return inst.CreatedAt.IsZero() || !inst.CreatedAt.Before(at)
