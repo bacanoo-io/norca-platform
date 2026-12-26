@@ -57,6 +57,7 @@ type fakeNodes struct {
 	// plan of the servers has it, and Detail has not.
 	waiting   map[string][]NodeAlloc
 	unchecked int
+	unheard   int // allocations with a place only on nodes that a new leader has not heard of
 	planErr   error
 	asked     []string
 	// places is how many allocations of a job the other nodes take: the servers
@@ -93,7 +94,7 @@ func (f *fakeNodes) DrainPlan(_ context.Context, id string) (*DrainPlan, error) 
 	if f.planErr != nil {
 		return nil, f.planErr
 	}
-	plan := &DrainPlan{Unchecked: f.unchecked}
+	plan := &DrainPlan{Unchecked: f.unchecked + f.unheard, Unheard: f.unheard}
 	places := maps.Clone(f.places)
 	for _, n := range f.nodes {
 		if n.ID == id || !f.isGoing(n.ID) {

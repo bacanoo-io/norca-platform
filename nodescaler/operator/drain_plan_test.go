@@ -149,6 +149,36 @@ func TestRollout_AsksBeforeTheDrain(t *testing.T) {
 	})
 }
 
+// A new leader has not heard of the nodes that would take the work, for longer than drainGrace:
+// the leader can wait longer for their first heartbeats. The rollout waits for the answer and does not back off. What
+// comes after it, an error here, has its whole time.
+func TestAsking_LeaderHasNotHeardOfNodes(t *testing.T) {
+	e, old := askingRoll(t)
+	e.nodes.noPlace = nil
+	e.nodes.unheard = 2
+	for range 20 {
+		e.advance(time.Minute)
+		e.reconcile()
+		if len(e.nodes.drains) != 0 || len(e.rollout().Replacing) != 1 {
+			t.Fatalf("drains %v, rollout %+v", e.nodes.drains, e.status()["rollout"])
+		}
+	}
+	if c := conditionOf(e.status(), CondRolling); !strings.Contains(fmt.Sprint(c["message"]), "has not heard") {
+		t.Fatalf("condition %v", c)
+	}
+	e.nodes.unheard, e.nodes.planErr = 0, errors.New("no answer")
+	e.advance(drainGrace - time.Second)
+	e.reconcile()
+	if len(e.rollout().Replacing) != 1 {
+		t.Fatalf("rollout %+v", e.status()["rollout"])
+	}
+	e.nodes.planErr = nil
+	e.reconcile()
+	if !slices.Equal(e.nodes.drains, []string{old}) {
+		t.Fatalf("drains %v", e.nodes.drains)
+	}
+}
+
 // An error or an answer that is not complete does not let a node go.
 func TestAskingFails(t *testing.T) {
 	fail := map[string]func(*fakeNodes){
@@ -545,12 +575,12 @@ func TestAPINodes_DrainPlan(t *testing.T) {
 	answer := func(code int, body string) *APINodes { return planAnswer(t, code, body) }
 	plan, err := answer(200, `{"NodeID":"n1","Unplaced":[{"ID":"a","Name":"web.g[0]","Namespace":"default","JobID":"web",
 		"TaskGroup":"g","Kind":"no_place","Reason":"memory","Nodes":2},{"ID":"b","JobID":"db","Kind":"version_held"}],
-		"Hidden":{"no_place":2,"version_held":1},"Unchecked":4}`).DrainPlan(t.Context(), "n1")
+		"Hidden":{"no_place":2,"version_held":1},"Unchecked":4,"Unheard":1}`).DrainPlan(t.Context(), "n1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := NodeAlloc{ID: "a", Namespace: "default", JobID: "web", Group: "g", Name: "web.g[0]"}
-	if len(plan.Unplaced) != 2 || plan.Unplaced[0] != (PlannedAlloc{want, "memory on 2 nodes"}) || plan.Hidden != 3 || plan.Unchecked != 4 ||
+	if len(plan.Unplaced) != 2 || plan.Unplaced[0] != (PlannedAlloc{want, "memory on 2 nodes"}) || plan.Hidden != 3 || plan.Unchecked != 4 || plan.Unheard != 1 ||
 		plan.why() != "memory on 2 nodes, its job waits for a promotion or an approval" {
 		t.Fatalf("plan: %+v", plan)
 	}

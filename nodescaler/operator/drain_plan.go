@@ -61,13 +61,19 @@ const (
 // ErrNoDrainPlan is returned by servers that do not know the question.
 var ErrNoDrainPlan = errors.New("the servers do not know the drain plan of a node")
 
+// errUnheard is the answer of a new leader that has not heard yet of the nodes that would take
+// the work. It ends when the leader has waited for their first heartbeats, for a time that the
+// operator does not know: failover_heartbeat_ttl, or longer with many clients.
+var errUnheard = errors.New("the leader of the servers is new and has not heard yet of the nodes that would take the work")
+
 // DrainPlan is the work of a node without another place.
 type DrainPlan struct {
 	Unplaced []PlannedAlloc
 	// Hidden is the number of the ones in namespaces that the token may not read.
 	Hidden int
-	// Unchecked is the number of allocations the servers did not get to.
-	Unchecked int
+	// Unchecked is the number of allocations the servers did not get to, and of those with a
+	// place only on nodes of which their new leader has not heard yet. Unheard are the latter.
+	Unchecked, Unheard int
 }
 
 // PlannedAlloc is an allocation without another place.
@@ -87,7 +93,7 @@ func (n *APINodes) DrainPlan(ctx context.Context, nodeID string) (*DrainPlan, er
 	case err != nil:
 		return nil, err
 	}
-	plan := &DrainPlan{Unchecked: answer.Unchecked}
+	plan := &DrainPlan{Unchecked: answer.Unchecked, Unheard: answer.Unheard}
 	for _, a := range answer.Unplaced {
 		p := PlannedAlloc{NodeAlloc: NodeAlloc{ID: a.ID, Namespace: a.Namespace, JobID: a.JobID, Group: a.TaskGroup, Name: a.Name}}
 		switch {
@@ -123,6 +129,8 @@ func (r *Reconciler) askDrainPlan(ctx context.Context, nodeID string) (*DrainPla
 		return nil, nil
 	case err != nil:
 		return nil, err
+	case plan.isFree() && plan.Unheard > 0:
+		return nil, errUnheard
 	case plan.isFree() && plan.Unchecked > 0:
 		return nil, fmt.Errorf("the servers did not look at %d allocations of the node in their time", plan.Unchecked)
 	}
