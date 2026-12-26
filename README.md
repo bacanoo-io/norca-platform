@@ -514,7 +514,11 @@ norca-provider -config providers.json
 
 A node provider is registered with a `norca.io/NodeProvider` object (its
 endpoint, the Variable with its token, the groups it offers) and keeps a
-heartbeat in the status. The operator calls it:
+heartbeat in the status. A provider whose heartbeat did not change for
+`-provider-ttl` (3 minutes) is `ProviderUnavailable`. The operator counts that
+by its own clock, so the clock of the provider can be another one; an operator
+that has just started takes an old heartbeat for one of a provider that is
+gone until it changes. The operator calls it:
 
 ```
 GET    {endpoint}/v1/groups/{group}                 the instances and the capacity of one node

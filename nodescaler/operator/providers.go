@@ -21,8 +21,13 @@ type registeredProvider struct {
 	Name          string
 	Endpoint      string
 	TokenVariable string
-	Heartbeat     time.Time // zero: no heartbeat
+	Heartbeat     time.Time // by the clock of the provider; zero: no heartbeat
 	Groups        map[string]bool
+
+	// since is when this operator saw the heartbeat first, by its own clock, and
+	// hasChanged is false until it saw another one before.
+	since      time.Time
+	hasChanged bool
 }
 
 // providers reads the NodeProvider objects and calls the providers.
@@ -30,8 +35,8 @@ type providers struct {
 	objs controller.ObjectsAPI
 	vars controller.VariablesAPI
 
-	// ttl is how old a heartbeat may be. A provider without a heartbeat is a
-	// static registration and always available.
+	// ttl is how long a heartbeat may stay the same. A provider without a
+	// heartbeat is a static registration and always available.
 	ttl time.Duration
 
 	// tokenNamespace is the namespace of the token Variables.
@@ -81,6 +86,14 @@ func (p *providers) list(ctx context.Context) (map[string]*registeredProvider, e
 		if hb, ok := o.Status["heartbeat"].(string); ok {
 			reg.Heartbeat, _ = time.Parse(time.RFC3339, hb)
 		}
+		reg.since = p.now()
+		if prev := p.cached[o.Name]; prev != nil {
+			if prev.Heartbeat.Equal(reg.Heartbeat) {
+				reg.since, reg.hasChanged = prev.since, prev.hasChanged
+			} else {
+				reg.hasChanged = true
+			}
+		}
 		out[o.Name] = reg
 	}
 	p.cached, p.at = out, p.now()
@@ -115,12 +128,22 @@ func (p *providers) client(ctx context.Context, name, group string) (*provider.C
 	return p.clientOf(ctx, reg)
 }
 
-// available checks that a provider is alive: a heartbeat within the TTL,
-// or none (a static registration).
+// available checks that a provider is alive: its heartbeat changed within the TTL, or it
+// has none (a static registration). The provider writes the time of its own clock, so the
+// time since the change is counted by the clock of the operator. An operator that is new
+// has seen no change yet: until then an old heartbeat is one of a provider that died
+// before, whose next heartbeat would show that it lives and only its clock is behind.
 func (p *providers) available(reg *registeredProvider) error {
-	if !reg.Heartbeat.IsZero() && p.now().Sub(reg.Heartbeat) > p.ttl {
+	if reg.Heartbeat.IsZero() {
+		return nil
+	}
+	age := p.now().Sub(reg.since)
+	if !reg.hasChanged {
+		age = max(age, p.now().Sub(reg.Heartbeat))
+	}
+	if age > p.ttl {
 		return &errUnavailable{"ProviderUnavailable",
-			fmt.Sprintf("the heartbeat of provider %q is %s old", reg.Name, p.now().Sub(reg.Heartbeat).Round(time.Second))}
+			fmt.Sprintf("the heartbeat of provider %q is %s old", reg.Name, age.Round(time.Second))}
 	}
 	return nil
 }

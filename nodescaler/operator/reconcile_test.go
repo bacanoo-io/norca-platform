@@ -687,6 +687,7 @@ func TestReconcile_ProviderNotAvailable(t *testing.T) {
 	// A heartbeat older than the TTL.
 	e.putGroup(2, nil)
 	e.registerProvider(e.now.Add(-10*time.Minute), "")
+	e.r = e.newReconciler() // one that did not see it change
 	e.reconcile()
 	if c := conditionOf(e.status(), CondProviderAvailable); c["reason"] != "ProviderUnavailable" {
 		t.Fatalf("condition: %+v", c)
