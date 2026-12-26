@@ -26,6 +26,7 @@ func TestJoin_OtherClock(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newEnv(t, "")
 			e.skew = tt.skew
+			e.now = e.now.Add(600 * time.Millisecond) // the status may not make it earlier
 			e.staticProvider()
 			e.putGroup(1, nil)
 			e.reconcile()

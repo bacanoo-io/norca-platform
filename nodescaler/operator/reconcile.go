@@ -932,7 +932,8 @@ func nodeRecords(o *observed, m *removal, ro *rollout, now time.Time) []any {
 		rec := map[string]any{
 			"instance": inst.ID, "state": inst.State, "request": inst.RequestID,
 			"created": inst.CreatedAt.UTC().Format(time.RFC3339),
-			"seen":    now.Add(-o.age(inst, now)).UTC().Format(time.RFC3339),
+			// Without its fraction the time would begin up to a second earlier.
+			"seen": now.Add(-o.age(inst, now)).UTC().Format(time.RFC3339Nano),
 		}
 		if inst.Reason != "" {
 			rec["reason"] = inst.Reason
