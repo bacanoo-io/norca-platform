@@ -266,7 +266,8 @@ func (o *observed) counts() (ready, joining, failed, live int64) {
 	return ready, joining, failed, live
 }
 
-// age is how long the operator knows the instance. The time that the provider made it at is
+// age is how long the operator knows the instance without a node: one that lost its node counts
+// anew. The time that the provider made it at is
 // by another clock, or not known.
 func (o *observed) age(inst provider.Instance, now time.Time) time.Duration {
 	if seen, ok := o.seen[inst.ID]; ok {
@@ -932,8 +933,6 @@ func nodeRecords(o *observed, m *removal, ro *rollout, now time.Time) []any {
 		rec := map[string]any{
 			"instance": inst.ID, "state": inst.State, "request": inst.RequestID,
 			"created": inst.CreatedAt.UTC().Format(time.RFC3339),
-			// Without its fraction the time would begin up to a second earlier.
-			"seen": now.Add(-o.age(inst, now)).UTC().Format(time.RFC3339Nano),
 		}
 		if inst.Reason != "" {
 			rec["reason"] = inst.Reason
@@ -941,6 +940,10 @@ func nodeRecords(o *observed, m *removal, ro *rollout, now time.Time) []any {
 		if n, ok := o.nodeOf[instanceKey(inst)]; ok {
 			rec["node"] = n.ID
 			rec["ready"] = n.Ready
+		} else {
+			// Only the time to join is counted from it, and the entries are what limits the size
+			// of a group. Without its fraction the time would begin up to a second earlier.
+			rec["seen"] = now.Add(-o.age(inst, now)).UTC().Format(time.RFC3339Nano)
 		}
 		if o.slow[inst.ID] {
 			rec["slow"] = true

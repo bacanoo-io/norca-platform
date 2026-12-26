@@ -98,7 +98,7 @@ The operator writes the status of the group:
 | `joining` | Live instances whose node has not joined yet, without the slow ones (they no longer count as capacity). |
 | `failed` | Instances the provider reports as failed. |
 | `capacity`, `allocatable` | The size of a machine from the provider, less `spec.node.reserved`. |
-| `nodes` | One entry per instance: `instance`, `state`, `request`, `created` (by the clock of the provider), `seen` (when the operator saw it first, by its own clock), `node` and `ready` once it joined, `slow` while it joins after `join.slow_after`. |
+| `nodes` | One entry per instance: `instance`, `state`, `request`, `created` (by the clock of the provider), `seen` (when the operator saw it first, by its own clock) until it joined, then `node` and `ready`, `slow` while it joins after `join.slow_after`. |
 | `lastRequest` | The number of the last request. |
 | `pendingRequests` | The requests the provider answered whose instances its listing has not all shown: `number`, `count` (the instances the request made), `at` (when it was made, the last time), `asks` (how many times it was made), `asked` (the largest number of instances it was made for: its instances have the names `<base>-<number>-1` to `-<asked>`), `listed` (the IDs of the instances a listing has shown) and `listedNames` (their names: a request made again does not name them). |
 | `join` | The join failures in a row (`failures`, `lastFailure`), the template (`revision`) and `resumed` generation they count for, `since`, the time of the last failure or of the last instance tried while the group was stopped, and `try`, the number of that request. An instance counts when its label `norca.join_revision` names that template and generation. |
