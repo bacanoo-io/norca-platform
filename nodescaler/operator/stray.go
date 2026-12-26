@@ -39,12 +39,16 @@ import (
 //
 // A node the operator made ineligible because its instance was not known is
 // remembered (status.madeIneligible) and made eligible again when the listing
-// shows the instance, if the instance was created before the node was made
-// ineligible: then the listing was behind, and the node was the node of an
-// instance all along. A node that had the name before the instance was made
-// stays ineligible, and so does one that was ineligible already, that a
-// second ready node made foreign, or that is being drained: the operator only
-// undoes what it did, for this one reason.
+// shows the instance, if the node says that it is of the request of the
+// instance (MetaRequest, from its bootstrap): then the listing was behind, and
+// the node was the node of an instance all along. A node that had the name
+// before the instance was made does not, and stays ineligible. So does one that
+// was ineligible already, that a second ready node made foreign, or that is
+// being drained: the operator only undoes what it did, for this one reason. Of
+// a node that names no request (it did not get the bootstrap of the operator)
+// only the times are known: the instance has to be made before the node was
+// made ineligible, which is right as far as the clocks of the provider and of
+// the operator agree.
 
 // CondForeignNode is True when a ready node of the group runs without an
 // instance of the operator.
@@ -240,9 +244,8 @@ func (r *Reconciler) handleStrays(ctx context.Context, obj *api.CustomObject, st
 // strays any more, once the listing shows their instance. Such a node is
 // still to be made eligible, and stays in made, while its instance is one of
 // a request the listing has not shown, or while the call fails. It is left
-// ineligible, and forgotten, when the instance was not created before the
-// node was made ineligible (the node had the name first: it was not the
-// node of this instance then), when the instance is not live, and when the
+// ineligible, and forgotten, when it had the name before the instance was
+// made (hadNameFirst), when the instance is not live, and when the
 // node is being drained or is eligible already (other hands). A node that
 // is gone is forgotten.
 func (r *Reconciler) restoreEligible(ctx context.Context, obj *api.CustomObject, before ineligibleNodes, stray map[string]bool,
@@ -272,11 +275,6 @@ func (r *Reconciler) restoreEligible(ctx context.Context, obj *api.CustomObject,
 		if node.Eligible || !isLive(inst) {
 			continue
 		}
-		if inst.CreatedAt.IsZero() || !inst.CreatedAt.Before(m.At) {
-			r.log.Info("a node that had the name of an instance before the instance was made stays ineligible",
-				"group", obj.Name, "node", node.Name, "instance", name)
-			continue
-		}
 		d, err := r.Nodes.Detail(ctx, id)
 		switch {
 		case errors.Is(err, ErrNodeNotFound):
@@ -286,6 +284,10 @@ func (r *Reconciler) restoreEligible(ctx context.Context, obj *api.CustomObject,
 			made[id] = m
 			continue
 		case d.Draining || d.Eligible:
+			continue
+		case hadNameFirst(d.Meta[MetaRequest], inst, m.At):
+			r.log.Info("a node that had the name of an instance before the instance was made stays ineligible",
+				"group", obj.Name, "node", node.Name, "instance", name)
 			continue
 		}
 		if err := r.Nodes.SetEligible(ctx, id); err != nil {
@@ -297,4 +299,13 @@ func (r *Reconciler) restoreEligible(ctx context.Context, obj *api.CustomObject,
 			"node %s is eligible again: the provider lists its instance %s, which it did not when the node was made ineligible",
 			node.Name, name))
 	}
+}
+
+// hadNameFirst reports whether a node that was made ineligible at a time was not the node of
+// the instance. request is the one that the node says it is of, "" when it names none.
+func hadNameFirst(request string, inst provider.Instance, at time.Time) bool {
+	if request != "" {
+		return request != inst.RequestID
+	}
+	return inst.CreatedAt.IsZero() || !inst.CreatedAt.Before(at)
 }

@@ -366,8 +366,10 @@ The instances of the requests in `pendingRequests` are instances the
 provider has (see the listings that lag). A node the operator made
 ineligible because its instance was not known is in `madeIneligible`, and
 is made eligible again (`NodeEligible`) when the listing shows the
-instance, if the instance was created before the node was made ineligible:
-the listing was behind. A node that had the name before the instance was
+instance, if the node says that it is of the request of that instance (the
+meta `norca.request` of the bootstrap; without it, if the instance was created
+before the node was made ineligible, by the clocks of both): the listing was
+behind. A node that had the name before the instance was
 made stays ineligible, and so does a node that was ineligible already, a
 second node of an instance, and a node that is being drained: the operator
 undoes only what it did, for this reason alone.

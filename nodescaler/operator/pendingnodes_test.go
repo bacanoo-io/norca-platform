@@ -200,7 +200,14 @@ func TestPendingNodes_AForgottenRequestFallsBack(t *testing.T) {
 // and its node (n1) has registered; ten seconds have passed.
 func lostStatusWrite(t *testing.T, node Node) *env {
 	t.Helper()
+	return lostStatusWriteSkew(t, node, 0)
+}
+
+// lostStatusWriteSkew is lostStatusWrite with a provider whose clock is off by skew.
+func lostStatusWriteSkew(t *testing.T, node Node, skew time.Duration) *env {
+	t.Helper()
 	e := newEnv(t, "")
+	e.mock.Now = func() time.Time { return e.now.Add(skew) }
 	e.putGroup(1, nil)
 	e.backend.FailNext("UpdateObjectStatus", errors.New("the servers are away"))
 	if _, err := e.r.Reconcile(context.Background(), controller.ObjectKey{Name: "workers-dc1"}); err == nil {
