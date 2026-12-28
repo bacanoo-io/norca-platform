@@ -95,7 +95,7 @@ The operator writes the status of the group:
 | Field | Meaning |
 | --- | --- |
 | `replicas` | Ready nodes of the group's instances. |
-| `joining` | Live instances whose node has not joined yet, without the slow ones (they no longer count as capacity). |
+| `joining` | Live instances whose node has not joined yet, or has joined and still starts. The slow ones are left out (they no longer count as capacity). |
 | `failed` | Instances the provider reports as failed. |
 | `capacity`, `allocatable` | The size of a machine from the provider, less `spec.node.reserved`. |
 | `nodes` | One entry per instance: `instance`, `state`, `request`, `created` (by the clock of the provider), `seen` (when the operator saw it first, by its own clock) until it joined, then `node` and `ready`, `slow` while it joins after `join.slow_after`. |

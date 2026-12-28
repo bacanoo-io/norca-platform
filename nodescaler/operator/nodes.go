@@ -32,6 +32,9 @@ type Node struct {
 	Ready    bool
 	Eligible bool
 
+	// Starting is a node that has registered and is not ready yet.
+	Starting bool
+
 	// DownSince is since when the node has been down; zero for a node that
 	// is not down.
 	DownSince time.Time
@@ -242,6 +245,7 @@ func (n *APINodes) Nodes(ctx context.Context, datacenter, pool, class string) ([
 		node := Node{
 			ID: s.ID, Name: s.Name, Instance: marks[0], Group: marks[1],
 			Ready:       s.Status == api.NodeStatusReady,
+			Starting:    s.Status == api.NodeStatusInit,
 			Eligible:    s.SchedulingEligibility == api.NodeSchedulingEligible,
 			CreateIndex: s.CreateIndex,
 		}

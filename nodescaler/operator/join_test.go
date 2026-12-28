@@ -160,6 +160,37 @@ func TestJoin_ANodeThatJoinsEndsTheRow(t *testing.T) {
 	}
 }
 
+// A node registers before it is ready. Until then it is on its way: with neither count the
+// autoscaler asks for another one for the same work.
+func TestJoin_ANodeThatStartsIsJoining(t *testing.T) {
+	e := newEnv(t, "")
+	e.putGroup(2, nil)
+	e.reconcile()
+	insts := e.instances()
+	first := Node{ID: "n1", Instance: insts[0].Name, Ready: true}
+
+	e.nodes.set(first, Node{ID: "n2", Instance: insts[1].Name, Starting: true})
+	if d := e.reconcile(); d != e.r.cfg.JoinCheck {
+		t.Fatalf("a node that starts is not looked at again: %v", d)
+	}
+	if st := e.status(); st["replicas"] != 1.0 || st["joining"] != 1.0 {
+		t.Fatalf("replicas %v joining %v, want 1 and 1", st["replicas"], st["joining"])
+	}
+
+	e.nodes.set(first, Node{ID: "n2", Instance: insts[1].Name, Ready: true})
+	e.reconcile()
+	if st := e.status(); st["replicas"] != 2.0 || st["joining"] != 0.0 {
+		t.Fatalf("replicas %v joining %v, want 2 and 0", st["replicas"], st["joining"])
+	}
+
+	// One that is down is not on its way.
+	e.nodes.set(first, Node{ID: "n2", Instance: insts[1].Name, DownSince: e.now})
+	e.reconcile()
+	if st := e.status(); st["replicas"] != 1.0 || st["joining"] != 0.0 {
+		t.Fatalf("replicas %v joining %v, want 1 and 0", st["replicas"], st["joining"])
+	}
+}
+
 func TestJoin_SlowNodeNoLongerCounts(t *testing.T) {
 	e := newEnv(t, "")
 	e.putGroup(1, nil)

@@ -238,9 +238,9 @@ func (r *Reconciler) observe(group string, pg *provider.Group, status map[string
 }
 
 // counts returns the ready nodes, the instances whose node has not joined
-// (the slow ones left out: they no longer count as capacity), the failed
-// instances and the live instances (creating or running). The instances the
-// listing of the provider does not show yet are live and joining.
+// (the slow ones left out: they no longer count as capacity) or still starts,
+// the failed instances and the live instances (creating or running). The
+// instances the listing of the provider does not show yet are live and joining.
 func (o *observed) counts() (ready, joining, failed, live int64) {
 	joining, live = o.pending, o.pending
 	for _, inst := range o.instances {
@@ -259,7 +259,7 @@ func (o *observed) counts() (ready, joining, failed, live int64) {
 		switch n, ok := o.nodeOf[instanceKey(inst)]; {
 		case ok && n.Ready:
 			ready++
-		case !ok && !o.slow[inst.ID]:
+		case ok && n.Starting, !ok && !o.slow[inst.ID]:
 			joining++
 		}
 	}

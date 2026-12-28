@@ -36,6 +36,25 @@ func serveAPI(t *testing.T, answers map[string]any) *APINodes {
 	return &APINodes{Client: client}
 }
 
+func TestAPINodes_Status(t *testing.T) {
+	answers := map[string]any{}
+	var stubs []*api.NodeListStub
+	for _, status := range []string{"initializing", "ready", "down", "disconnected"} {
+		stubs = append(stubs, &api.NodeListStub{ID: status, Status: status, Datacenter: "dc1", NodePool: "workers"})
+		answers["/v1/node/"+status] = &api.Node{ID: status, Status: status, StatusUpdatedAt: 1000}
+	}
+	answers["/v1/nodes"] = stubs
+	nodes, err := serveAPI(t, answers).Nodes(t.Context(), "dc1", "workers", "")
+	if err != nil || len(nodes) != len(stubs) {
+		t.Fatalf("nodes %+v, error %v", nodes, err)
+	}
+	for _, n := range nodes {
+		if n.Starting != (n.ID == "initializing") || n.Ready != (n.ID == "ready") || n.DownSince.IsZero() != (n.ID != "down") {
+			t.Errorf("%s: %+v", n.ID, n)
+		}
+	}
+}
+
 func TestAPINodes_DetailOfADrainedNode(t *testing.T) {
 	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	alloc := func(id, desired, client string, modified time.Time, change func(*api.Allocation)) *api.Allocation {
