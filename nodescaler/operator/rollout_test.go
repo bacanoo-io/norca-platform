@@ -170,7 +170,7 @@ func TestRollout_MarkedSurge(t *testing.T) {
 	if c := conditionOf(st, CondRolling); c["status"] != "False" || !e.hasEvent("Replaced") {
 		t.Fatalf("Rolling: %+v, Replaced event %t", c, e.hasEvent("Replaced"))
 	}
-	if spec := e.backend.GetObject(NodeGroupKind, "", "workers-dc1").Spec; spec["replicas"] != 2.0 {
+	if spec := normalize(e.backend.GetObject(NodeGroupKind, "", "workers-dc1").Spec); spec["replicas"] != 2.0 {
 		t.Fatalf("the scale changed: %v", spec["replicas"])
 	}
 }

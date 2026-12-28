@@ -36,14 +36,12 @@ func TestWebhook_LoadBalancer(t *testing.T) {
 	srv := httptest.NewServer(newWebhookMux(webhookConfig{classes: []string{"nomad", "edge"}, defaultClass: "edge"}))
 	defer srv.Close()
 
-	// Defaulting fills in the class of the region as a patch of the spec.
+	// Defaulting fills in the class of the region as a patch of that field.
 	r := review(t, srv.URL+"/default", "create", `{"service":"web","port":80}`, "")
 	must.True(t, r.Allowed)
 	var patch []map[string]any
 	must.NoError(t, json.Unmarshal(r.Patch, &patch))
-	must.Eq(t, "replace", patch[0]["op"])
-	must.Eq(t, "/spec", patch[0]["path"])
-	must.Eq[any](t, "edge", patch[0]["value"].(map[string]any)["class"])
+	must.Eq(t, []map[string]any{{"op": "add", "path": "/spec/class", "value": "edge"}}, patch)
 
 	r = review(t, srv.URL+"/default", "create", `{"service":"web","port":80,"class":"nomad"}`, "")
 	must.True(t, r.Allowed)
