@@ -69,7 +69,10 @@ func (s initSystem) startCommands(service string) [][]string {
 func (s initSystem) reloadCommand(service string) []string {
 	switch s {
 	case initSystemd:
-		return []string{"systemctl", "kill", "--kill-whom=main", "--signal=HUP", service}
+		// Only the agent gets the signal, and not its tasks. systemd before 252, as in
+		// Debian 11 and Ubuntu 22.04, knows the option only by this name, and later ones
+		// still take it.
+		return []string{"systemctl", "kill", "--kill-who=main", "--signal=HUP", service}
 	case initOpenRC:
 		return []string{"rc-service", service, "reload"}
 	default:

@@ -56,7 +56,7 @@ func TestInitSystemCommands(t *testing.T) {
 		reload []string
 	}{
 		{initSystemd, [][]string{{"systemctl", "enable", "--now", "norca"}},
-			[]string{"systemctl", "kill", "--kill-whom=main", "--signal=HUP", "norca"}},
+			[]string{"systemctl", "kill", "--kill-who=main", "--signal=HUP", "norca"}},
 		{initOpenRC, [][]string{{"rc-update", "add", "norca", "default"}, {"rc-service", "norca", "start"}},
 			[]string{"rc-service", "norca", "reload"}},
 		{initUnknown, nil, nil},
